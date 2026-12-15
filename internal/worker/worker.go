@@ -192,7 +192,8 @@ func (w *Worker) runTask(ctx context.Context, repo config.Repo, in reconcile.Inp
 
 	status := store.TaskSucceeded
 	switch {
-	case errors.Is(err, ErrRaced), errors.Is(err, context.Canceled):
+	case errors.Is(err, ErrRaced), errors.Is(err, context.Canceled), err != nil && ctx.Err() != nil:
+		// ctx.Err: shutdown killed a subprocess, whose error doesn't wrap context.Canceled.
 		status, result = store.TaskAborted, err.Error()
 		log.Warn("task aborted", "err", err)
 	case err != nil:
