@@ -165,6 +165,7 @@ type BuildParams struct {
 	Policy       config.Review
 	SelfAuthored bool // PR opened by the bot: GitHub forbids REQUEST_CHANGES/APPROVE
 	TaskID       int64
+	Round        int // review round (1 = first since the last human push)
 }
 
 // Build turns codex output into a review payload. Every finding becomes an
@@ -180,7 +181,7 @@ func Build(out Output, diff Commentable, p BuildParams) Payload {
 	sort.SliceStable(findings, func(i, j int) bool { return sevRank(findings[i].Severity) < sevRank(findings[j].Severity) })
 
 	for _, f := range findings {
-		body := FormatFinding(f)
+		body := FormatFinding(f, p.Round, p.Policy.Blocks(f.Severity, p.Round))
 		path, line := f.Path, 0
 		if f.Line != nil {
 			line = *f.Line
@@ -218,6 +219,12 @@ func Build(out Output, diff Commentable, p BuildParams) Payload {
 	if s := strings.TrimSpace(out.Summary); s != "" {
 		b.WriteString(s + "\n\n")
 	}
+	blocking := 0
+	for _, f := range out.Findings {
+		if p.Policy.Blocks(f.Severity, p.Round) {
+			blocking++
+		}
+	}
 	if n := len(out.Findings); n == 0 {
 		b.WriteString("No findings.\n")
 	} else {
@@ -226,7 +233,14 @@ func Build(out Output, diff Commentable, p BuildParams) Payload {
 			counts[f.Severity]++
 		}
 		fmt.Fprintf(&b, "**%d finding(s):** %d blocking, %d important, %d nit. ", n, counts["blocking"], counts["important"], counts["nit"])
-		b.WriteString("Each is an inline thread; codebot will push fixes and resolve them.\n")
+		switch {
+		case blocking == n:
+			b.WriteString("Each is an inline thread; codebot will push fixes and resolve them.\n")
+		case blocking == 0:
+			fmt.Fprintf(&b, "In review round %d these are advisory only: they don't block approval and codebot won't fix them.\n", p.Round)
+		default:
+			fmt.Fprintf(&b, "Codebot will fix the %d that block approval; the rest are advisory in review round %d.\n", blocking, p.Round)
+		}
 	}
 	if len(overflow) > 0 {
 		b.WriteString("\n#### Findings that could not be posted inline\n\n")
@@ -237,17 +251,22 @@ func Build(out Output, diff Commentable, p BuildParams) Payload {
 	fmt.Fprintf(&b, "\n<!-- codebot:review task=%d head=%s -->", p.TaskID, p.HeadSHA)
 	pl.Body = b.String()
 
-	if len(out.Findings) > 0 && !p.SelfAuthored {
+	if blocking > 0 && !p.SelfAuthored {
 		pl.Event = p.Policy.PostEventWithFindings
 	}
 	return pl
 }
 
-// FormatFinding renders a finding as a comment body with the severity marker
-// the reconciler reads back.
-func FormatFinding(f Finding) string {
-	return fmt.Sprintf("**[%s] %s**\n\n%s\n\n<!-- %s%s -->",
-		f.Severity, strings.TrimSpace(f.Title), strings.TrimSpace(f.Body), reconcile.SeverityMarker, f.Severity)
+// FormatFinding renders a finding as a comment body with the severity and
+// round markers the reconciler reads back.
+func FormatFinding(f Finding, round int, blocks bool) string {
+	note := ""
+	if !blocks {
+		note = "_Advisory: doesn't block approval; codebot won't fix it unless asked._\n\n"
+	}
+	return fmt.Sprintf("**[%s] %s**\n\n%s\n\n%s<!-- %s%s --><!-- %s%d -->",
+		f.Severity, strings.TrimSpace(f.Title), strings.TrimSpace(f.Body), note,
+		reconcile.SeverityMarker, f.Severity, reconcile.RoundMarker, round)
 }
 
 func lineSuffix(line int) string {

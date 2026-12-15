@@ -37,7 +37,7 @@ type reviewPromptData struct {
 
 // Review runs an adversarial review of pr at its current head and (if post)
 // submits it to GitHub.
-func (w *Worker) Review(ctx context.Context, repo config.Repo, pr model.PR, lastReviewed string, taskID int64, post bool) (*ReviewResult, error) {
+func (w *Worker) Review(ctx context.Context, repo config.Repo, pr model.PR, lastReviewed string, round int, taskID int64, post bool) (*ReviewResult, error) {
 	pol := repo.Policy
 	head, _, err := w.WS.Sync(ctx, repo.FullName(), pr.Number, pr.BaseRef)
 	if err != nil {
@@ -122,7 +122,7 @@ func (w *Worker) Review(ctx context.Context, repo config.Repo, pr model.PR, last
 	w.Log.Info("codex review finished", "pr", prRef(repo, pr), "task", taskID, "findings", res.Findings, "took", cr.Duration.Round(1e9))
 
 	res.Payload = review.Build(out, review.ParseDiff(fullDiff), review.BuildParams{
-		HeadSHA: head, SinceSHA: data.SinceSHA, Policy: pol.Review, TaskID: taskID,
+		HeadSHA: head, SinceSHA: data.SinceSHA, Policy: pol.Review, TaskID: taskID, Round: round,
 		SelfAuthored: strings.EqualFold(pr.Author, w.BotUser),
 	})
 	pj, _ := json.MarshalIndent(res.Payload, "", "  ")

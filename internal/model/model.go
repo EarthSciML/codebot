@@ -40,6 +40,7 @@ type Comment struct {
 	Association string // OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE, ...
 	Body        string
 	URL         string
+	ReviewID    int64 // database id of the review the comment belongs to (0 if none)
 }
 
 // Thread is a pull request review thread.

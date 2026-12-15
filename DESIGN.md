@@ -137,6 +137,13 @@ All tasks run `codex exec` non-interactively in a worktree checked out at the PR
 ## Loop guards → `bot stuck`
 
 * `max_rounds` (default 3) review→fix cycles per PR.
+* `review.later_round_blocking_severities`: findings from review rounds after the first
+  (round = fix-review rounds since the last human push + 1, stored in each finding as
+  `<!-- codebot:round=N -->`) block only if their severity is listed; the rest are posted as
+  advisory, and a review with only advisory findings is a COMMENT. Keeps later rounds from
+  chasing ever-smaller findings, often in the bot's own fixes, up to the round cap.
+* Removing `bot stuck` (like a human push) resets the round/CI/conflict budgets, forgets
+  thread decisions, and makes earlier task failures stop counting toward `max_task_failures`.
 * `max_task_failures` (default 2) consecutive errors of the same task kind at the same head.
 * `max_ci_attempts` (default 3) per PR; also stuck immediately if the same failing check
   fails with the same error signature after a fix attempt.
@@ -210,6 +217,7 @@ defaults:
   review:
     mode: incremental                         # incremental | full
     blocking_severities: [blocking, important, nit]   # = every finding blocks approval
+    later_round_blocking_severities: [blocking, important, nit]  # rounds 2+ (default: same)
     post_event_with_findings: REQUEST_CHANGES  # or COMMENT
     max_inline_comments: 50
   ci:

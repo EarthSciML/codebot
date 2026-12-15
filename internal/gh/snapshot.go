@@ -31,7 +31,7 @@ query($owner: String!, $name: String!, $cursor: String) {
           pageInfo { hasNextPage }
           nodes {
             id isResolved isOutdated path line
-            comments(first: 30) { nodes { author { login } authorAssociation body url } }
+            comments(first: 30) { nodes { author { login } authorAssociation body url pullRequestReview { databaseId } } }
           }
         }
         commits(last: 1) {
@@ -102,6 +102,9 @@ type rawPR struct {
 					AuthorAssociation string    `json:"authorAssociation"`
 					Body              string    `json:"body"`
 					URL               string    `json:"url"`
+					Review            *struct {
+						DatabaseID int64 `json:"databaseId"`
+					} `json:"pullRequestReview"`
 				} `json:"nodes"`
 			} `json:"comments"`
 		} `json:"nodes"`
@@ -251,9 +254,11 @@ func normalizePR(fullName string, rp rawPR) model.PR {
 			th.Line = *t.Line
 		}
 		for _, c := range t.Comments.Nodes {
-			th.Comments = append(th.Comments, model.Comment{
-				Author: login(c.Author), Association: c.AuthorAssociation, Body: c.Body, URL: c.URL,
-			})
+			mc := model.Comment{Author: login(c.Author), Association: c.AuthorAssociation, Body: c.Body, URL: c.URL}
+			if c.Review != nil {
+				mc.ReviewID = c.Review.DatabaseID
+			}
+			th.Comments = append(th.Comments, mc)
 		}
 		pr.Threads = append(pr.Threads, th)
 	}

@@ -57,7 +57,7 @@ func (w *Worker) Act(ctx context.Context, repo config.Repo, perm model.Permissio
 		}
 		// Keep labels and bookkeeping current even when not starting the task.
 		if d.ClearThreads {
-			if err := w.Store.ClearThreads(repo.FullName(), pr.Number); err != nil {
+			if err := w.forget(repo, pr.Number); err != nil {
 				return err
 			}
 		}
@@ -77,6 +77,11 @@ func (w *Worker) Act(ctx context.Context, repo config.Repo, perm model.Permissio
 		return nil
 	}
 
+	if d.ClearThreads {
+		if err := w.forget(repo, pr.Number); err != nil {
+			return err
+		}
+	}
 	// Refuse to start a task that keeps failing at this head.
 	if d.Action.IsTask() {
 		n, err := w.Store.ConsecutiveFailures(repo.FullName(), pr.Number, string(d.Action), pr.Head.OID)
@@ -91,11 +96,6 @@ func (w *Worker) Act(ctx context.Context, repo config.Repo, perm model.Permissio
 
 	if d.Action == reconcile.ActMarkStuck {
 		return w.markStuck(ctx, repo, perm, in, d.State, d.State.StuckReason, log)
-	}
-	if d.ClearThreads {
-		if err := w.Store.ClearThreads(repo.FullName(), pr.Number); err != nil {
-			return err
-		}
 	}
 	if err := w.applyLabels(ctx, repo, pr, d.Labels, log); err != nil {
 		return err
@@ -144,7 +144,7 @@ func (w *Worker) runTask(ctx context.Context, repo config.Repo, in reconcile.Inp
 	switch d.Action {
 	case reconcile.ActReview:
 		var res *ReviewResult
-		if res, err = w.Review(ctx, repo, pr, st.LastReviewedSHA, taskID, post); err == nil {
+		if res, err = w.Review(ctx, repo, pr, st.LastReviewedSHA, st.Rounds+1, taskID, post); err == nil {
 			result = fmt.Sprintf(`{"findings":%d,"posted":%v,"url":%q,"dir":%q}`, res.Findings, res.Posted, res.ReviewURL, res.TaskDir)
 			log.Info("review done", "findings", res.Findings, "posted", res.Posted, "url", res.ReviewURL, "dir", res.TaskDir)
 			if post {
@@ -308,4 +308,13 @@ func (w *Worker) ensureLabels(ctx context.Context, repo config.Repo, log *slog.L
 		}
 	}
 	w.labelsReady[key] = ok
+}
+
+// forget drops thread records and past failures after a human push or a
+// manual unstick, so the PR gets a clean slate.
+func (w *Worker) forget(repo config.Repo, number int) error {
+	if err := w.Store.ClearThreads(repo.FullName(), number); err != nil {
+		return err
+	}
+	return w.Store.ResetFailures(repo.FullName(), number)
 }

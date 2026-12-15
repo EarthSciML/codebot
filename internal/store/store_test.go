@@ -59,3 +59,31 @@ func TestRoundTrip(t *testing.T) {
 		t.Errorf("missing db: %v %v", ro, err)
 	}
 }
+
+func TestResetFailures(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		id, _ := s.StartTask("o/r", 1, "fix-review", "h")
+		s.FinishTask(id, TaskFailed, "")
+	}
+	s.db.Exec(`UPDATE tasks SET started_at = started_at - 60`)
+	if n, _ := s.ConsecutiveFailures("o/r", 1, "fix-review", "h"); n != 2 {
+		t.Fatalf("before reset: %d failures, want 2", n)
+	}
+	if err := s.ResetFailures("o/r", 1); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := s.ConsecutiveFailures("o/r", 1, "fix-review", "h"); n != 0 {
+		t.Fatalf("after reset: %d failures, want 0", n)
+	}
+	// Reopening must not fail on the already-added column.
+	s.Close()
+	if s, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+}

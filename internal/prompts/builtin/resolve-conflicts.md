@@ -25,6 +25,12 @@ e.g. `git log --oneline {{.MergeBase}}..{{.HeadSHA}} -- <file>` (the PR's side),
    run here, say so.
 
 Rules:
+- Testing time is limited, and this task is killed at a hard time limit, losing all your work. Run
+  only targeted tests (the specific test files, cases or packages touching what you changed) in the
+  foreground, and wait for each to finish. Never start a test run in the background and then poll
+  for its results, and don't run a full test suite that takes more than about 15 minutes: CI runs
+  the full suite after codebot pushes your changes. If the only relevant test is too slow, say so in
+  `tests` and move on.
 - Do not run `git add`, `git commit`, `git merge --abort`, `git push` or change git configuration; codebot
   stages and commits the resolution for you.
 - Do not leave build outputs or scratch files in the working tree unless they are git-ignored.

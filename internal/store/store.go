@@ -116,6 +116,12 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
+	// Migrations for columns added after the first release.
+	if _, err := db.Exec(`ALTER TABLE prs ADD COLUMN failures_reset_at INTEGER NOT NULL DEFAULT 0`); err != nil &&
+		!strings.Contains(err.Error(), "duplicate column") {
+		db.Close()
+		return nil, fmt.Errorf("migrating schema: %w", err)
+	}
 	return &Store{db: db}, nil
 }
 
@@ -210,6 +216,15 @@ func (s *Store) ClearThreads(repo string, number int) error {
 	return err
 }
 
+// ResetFailures makes earlier failed tasks stop counting toward
+// limits.max_task_failures (e.g. when a human unsticks the PR).
+func (s *Store) ResetFailures(repo string, number int) error {
+	_, err := s.db.Exec(`INSERT INTO prs (repo, number, failures_reset_at) VALUES (?,?,?)
+		ON CONFLICT (repo, number) DO UPDATE SET failures_reset_at=excluded.failures_reset_at`,
+		repo, number, time.Now().Unix())
+	return err
+}
+
 // StartTask records a new running task and returns its id.
 func (s *Store) StartTask(repo string, number int, kind, headSHA string) (int64, error) {
 	res, err := s.db.Exec(`INSERT INTO tasks (repo, number, kind, status, head_sha, started_at) VALUES (?,?,?,?,?,?)`,
@@ -268,8 +283,10 @@ func (s *Store) RecentTasks(limit int) ([]Task, error) {
 // ConsecutiveFailures counts the most recent tasks of a kind for a PR at a
 // given head that failed, stopping at the first that did not.
 func (s *Store) ConsecutiveFailures(repo string, number int, kind, headSHA string) (int, error) {
+	// Failures before the last reset (human push or unstick) don't count.
 	rows, err := s.db.Query(`SELECT status, head_sha FROM tasks WHERE repo=? AND number=? AND kind=?
-		ORDER BY id DESC LIMIT 20`, repo, number, kind)
+		AND started_at >= COALESCE((SELECT failures_reset_at FROM prs WHERE repo=? AND number=?), 0)
+		ORDER BY id DESC LIMIT 20`, repo, number, kind, repo, number)
 	if err != nil {
 		return 0, err
 	}

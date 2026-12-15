@@ -103,10 +103,14 @@ type Comments struct {
 }
 
 type Review struct {
-	Mode                  string   `yaml:"mode"` // incremental | full
-	BlockingSeverities    []string `yaml:"blocking_severities"`
-	PostEventWithFindings string   `yaml:"post_event_with_findings"` // REQUEST_CHANGES | COMMENT
-	MaxInlineComments     int      `yaml:"max_inline_comments"`
+	Mode               string   `yaml:"mode"` // incremental | full
+	BlockingSeverities []string `yaml:"blocking_severities"`
+	// LaterRoundBlockingSeverities applies to findings from review rounds
+	// after the first (a round = one review→fix cycle since the last human
+	// push). Others are posted as advisory and don't block approval.
+	LaterRoundBlockingSeverities []string `yaml:"later_round_blocking_severities"`
+	PostEventWithFindings        string   `yaml:"post_event_with_findings"` // REQUEST_CHANGES | COMMENT
+	MaxInlineComments            int      `yaml:"max_inline_comments"`
 }
 
 type CI struct {
@@ -226,10 +230,11 @@ func BuiltinPolicy() Policy {
 			ReplyToThreads:          true,
 		},
 		Review: Review{
-			Mode:                  "incremental",
-			BlockingSeverities:    []string{"blocking", "important", "nit"},
-			PostEventWithFindings: "REQUEST_CHANGES",
-			MaxInlineComments:     50,
+			Mode:                         "incremental",
+			BlockingSeverities:           []string{"blocking", "important", "nit"},
+			LaterRoundBlockingSeverities: []string{"blocking", "important", "nit"},
+			PostEventWithFindings:        "REQUEST_CHANGES",
+			MaxInlineComments:            50,
 		},
 		CI: CI{
 			FixFailures:    true,
@@ -487,6 +492,11 @@ func validatePolicy(where string, p Policy) []string {
 			add("review.blocking_severities: unknown severity %q (want %v)", s, validSeverities)
 		}
 	}
+	for _, s := range p.Review.LaterRoundBlockingSeverities {
+		if !slices.Contains(validSeverities, s) {
+			add("review.later_round_blocking_severities: unknown severity %q (want %v)", s, validSeverities)
+		}
+	}
 	if !slices.Contains([]string{"REQUEST_CHANGES", "COMMENT"}, p.Review.PostEventWithFindings) {
 		add("review.post_event_with_findings must be REQUEST_CHANGES or COMMENT")
 	}
@@ -581,4 +591,13 @@ func dedupe(ss []string) []string {
 func Effective(p Policy) (string, error) {
 	b, err := yaml.Marshal(p)
 	return string(b), err
+}
+
+// Blocks reports whether a finding of severity sev from review round
+// (1-based; 0 = unknown, treated as 1) blocks approval.
+func (r Review) Blocks(sev string, round int) bool {
+	if round > 1 {
+		return slices.Contains(r.LaterRoundBlockingSeverities, sev)
+	}
+	return slices.Contains(r.BlockingSeverities, sev)
 }

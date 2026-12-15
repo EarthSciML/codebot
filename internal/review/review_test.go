@@ -108,3 +108,25 @@ func TestBuild(t *testing.T) {
 		t.Errorf("cap not applied: %d comments", len(capped.Comments))
 	}
 }
+
+func TestBuildLaterRoundAdvisory(t *testing.T) {
+	pol := config.BuiltinPolicy().Review
+	pol.LaterRoundBlockingSeverities = []string{"blocking"}
+	c := ParseDiff("diff --git a/x.go b/x.go\n--- a/x.go\n+++ b/x.go\n@@ -1,1 +1,2 @@\n a\n+b\n")
+	one := 2
+	out := Output{Findings: []Finding{{Path: "x.go", Line: &one, Severity: "important", Title: "t", Body: "b"}}}
+	p := Build(out, c, BuildParams{HeadSHA: "h", Policy: pol, Round: 2})
+	if p.Event != "COMMENT" {
+		t.Errorf("advisory-only review should be COMMENT, got %s", p.Event)
+	}
+	if !strings.Contains(p.Comments[0].Body, "Advisory") || !strings.Contains(p.Comments[0].Body, "codebot:round=2") {
+		t.Errorf("missing advisory note or round marker: %s", p.Comments[0].Body)
+	}
+	if reconcile.FindingRound(p.Comments[0].Body) != 2 {
+		t.Errorf("round not read back")
+	}
+	out.Findings[0].Severity = "blocking"
+	if p := Build(out, c, BuildParams{HeadSHA: "h", Policy: pol, Round: 2}); p.Event != "REQUEST_CHANGES" || strings.Contains(p.Comments[0].Body, "Advisory") {
+		t.Errorf("blocking finding in round 2 should request changes: %s %s", p.Event, p.Comments[0].Body)
+	}
+}

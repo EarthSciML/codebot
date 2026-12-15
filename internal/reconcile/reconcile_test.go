@@ -374,3 +374,50 @@ func TestWaitingForCILabel(t *testing.T) {
 		t.Errorf("disabled label added: %+v", d.Labels)
 	}
 }
+
+func TestLaterRoundFindingsAdvisory(t *testing.T) {
+	later := func(in *Input) { in.Policy.Review.LaterRoundBlockingSeverities = []string{"blocking"} }
+	marked := func(id, sev string, round int) model.Thread {
+		th := botFinding(id, sev)
+		th.Comments[0].Body += "<!-- codebot:round=" + string(rune('0'+round)) + " -->"
+		return th
+	}
+	legacy := func(id, sev string, review int64) model.Thread {
+		th := botFinding(id, sev)
+		th.Comments[0].ReviewID = review
+		return th
+	}
+	cases := []struct {
+		name    string
+		threads []model.Thread
+		want    Action
+	}{
+		{"round-1 important blocks", []model.Thread{marked("a", "important", 1)}, ActFixReview},
+		{"round-2 important is advisory", []model.Thread{marked("a", "important", 2), marked("b", "nit", 3)}, ActApprove},
+		{"round-2 blocking blocks", []model.Thread{marked("a", "blocking", 2)}, ActFixReview},
+		{"legacy: first review blocks", []model.Thread{legacy("a", "important", 10), legacy("b", "nit", 20)}, ActFixReview},
+		{"legacy: later review advisory", []model.Thread{legacy("b", "important", 20), legacy("c", "blocking", 10)}, ActFixReview},
+		{"unmarked without review id counts as round 1", []model.Thread{botFinding("a", "nit")}, ActFixReview},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			in := input(later, func(in *Input) { in.PR.Threads = c.threads })
+			d := Decide(in)
+			if d.Action != c.want {
+				t.Fatalf("got %s (%s), want %s", d.Action, d.Reason, c.want)
+			}
+			if c.want == ActFixReview {
+				for _, th := range d.Threads {
+					if th.ID == "b" {
+						t.Errorf("advisory thread b was scheduled for fixing")
+					}
+				}
+			}
+		})
+	}
+	// With the built-in default every round blocks on everything.
+	in := input(func(in *Input) { in.PR.Threads = []model.Thread{marked("a", "nit", 4)} })
+	if d := Decide(in); d.Action != ActFixReview {
+		t.Errorf("default policy: got %s, want fix-review", d.Action)
+	}
+}

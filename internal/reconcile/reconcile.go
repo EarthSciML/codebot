@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/ctessum/codebot/internal/config"
@@ -54,6 +55,21 @@ func FindingSeverity(body string) string {
 		return m[1]
 	}
 	return ""
+}
+
+// RoundMarker is embedded in every finding codebot posts: the review round
+// (1 = first review since the last human push) it came from.
+const RoundMarker = "codebot:round="
+
+var roundRE = regexp.MustCompile(`<!--\s*codebot:round=([0-9]+)\s*-->`)
+
+// FindingRound extracts the round marker from a comment body, or 0.
+func FindingRound(body string) int {
+	if m := roundRE.FindStringSubmatch(body); m != nil {
+		n, _ := strconv.Atoi(m[1])
+		return n
+	}
+	return 0
 }
 
 // Input is everything Decide looks at.
@@ -283,6 +299,16 @@ func canPushPR(in Input) bool {
 // should work on now (pending) and those it has already given up on (blocked).
 func classifyThreads(in Input) (pending, blocked []model.Thread) {
 	c := in.Policy.Comments
+	// Findings posted before round markers existed: those from the PR's
+	// earliest codebot review are round 1, later ones round 2+.
+	var firstReview int64
+	for _, t := range in.PR.Threads {
+		f := t.First()
+		if strings.EqualFold(f.Author, in.BotUser) && FindingSeverity(f.Body) != "" && f.ReviewID > 0 &&
+			(firstReview == 0 || f.ReviewID < firstReview) {
+			firstReview = f.ReviewID
+		}
+	}
 	for _, t := range in.PR.Threads {
 		if t.IsResolved {
 			continue
@@ -292,9 +318,14 @@ func classifyThreads(in Input) (pending, blocked []model.Thread) {
 			if !c.ActOnBotFindings {
 				continue
 			}
-			sev := FindingSeverity(first.Body)
-			if sev != "" && !slices.Contains(in.Policy.Review.BlockingSeverities, sev) {
-				continue
+			if sev := FindingSeverity(first.Body); sev != "" {
+				round := FindingRound(first.Body)
+				if round == 0 && first.ReviewID > 0 && first.ReviewID != firstReview {
+					round = 2
+				}
+				if !in.Policy.Review.Blocks(sev, round) {
+					continue // advisory
+				}
 			}
 		} else if !slices.Contains(c.ActOnAuthorAssociations, first.Association) {
 			continue

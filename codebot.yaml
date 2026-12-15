@@ -26,7 +26,8 @@ defaults:
     reply_to_threads: true
   review:
     mode: incremental                         # incremental | full
-    blocking_severities: [blocking, important, nit]   # every finding blocks approval
+    blocking_severities: [blocking, important, nit]   # first-round findings: all block approval
+    later_round_blocking_severities: [blocking]       # rounds 2+: others are advisory only
     post_event_with_findings: REQUEST_CHANGES  # or COMMENT
     max_inline_comments: 50
   ci:
@@ -38,7 +39,7 @@ defaults:
     proactive: true
     strategy: merge                           # merge only; never rebase/force-push
   limits:
-    max_rounds: 3                             # review -> fix cycles per PR
+    max_rounds: 6                             # review -> fix cycles per PR
     max_ci_attempts: 3
     max_conflict_attempts: 2
     max_task_failures: 2                      # consecutive codex/task errors at one head
