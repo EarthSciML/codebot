@@ -52,6 +52,9 @@ func (r Run) Args(schemaPath, outPath string) []string {
 		"--output-last-message", outPath,
 		"--json",
 		"--color", "never",
+		// Non-interactive: nobody can approve escalations, so don't ask; a
+		// command the sandbox blocks just fails and codex works around it.
+		"-c", `approval_policy="never"`,
 	}
 	if s.ReasoningEffort != "" {
 		args = append(args, "-c", "model_reasoning_effort="+s.ReasoningEffort)

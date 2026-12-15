@@ -18,7 +18,7 @@ func TestArgs(t *testing.T) {
 	}}
 	got := strings.Join(r.Args("/s.json", "/o.json"), " ")
 	for _, want := range []string{"exec --model m --sandbox workspace-write --cd /wt",
-		"--output-schema /s.json", "--output-last-message /o.json", "-c model_reasoning_effort=xhigh",
+		"--output-schema /s.json", `-c approval_policy="never"`, "--output-last-message /o.json", "-c model_reasoning_effort=xhigh",
 		"-c sandbox_workspace_write.network_access=true", "--add-dir /task/tmp --add-dir /cache", "--x -"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("args %q missing %q", got, want)
