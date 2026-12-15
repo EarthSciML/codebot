@@ -34,8 +34,9 @@ scripts/start-tmux.sh          # build and start the daemon in tmux window "code
 # or: bin/codebot run
 ```
 
-Stop it with Ctrl-C in its window; interrupted tasks are redone on the next start.
-`kill -HUP <pid>` reloads `codebot.yaml`.
+Stop it with Ctrl-C in its window; interrupted tasks are redone on the next start. To stop without
+losing work in progress (e.g. to upgrade), `kill -USR1 <pid>`: it starts no new tasks and exits once
+the running ones finish. `kill -HUP <pid>` reloads `codebot.yaml`.
 
 Useful commands:
 

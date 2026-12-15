@@ -13,7 +13,9 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sort"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -33,21 +35,25 @@ type Daemon struct {
 	GH      *gh.Client
 	Log     *slog.Logger
 
-	mu   sync.Mutex
-	cfg  *config.Config
-	busy map[string]string // "owner/name#N" -> running task kind
-	sem  chan struct{}
-	wg   sync.WaitGroup
-	kick chan struct{}
+	mu     sync.Mutex
+	cfg    *config.Config
+	busy   map[string]string    // "owner/name#N" -> running task kind
+	queued map[string]time.Time // PRs waiting for a slot -> since when
+	sem    chan struct{}
+	// draining (SIGUSR1): start no new tasks; exit once running ones finish.
+	draining atomic.Bool
+	wg       sync.WaitGroup
+	kick     chan struct{}
 }
 
 // New returns a daemon for cfg.
 func New(cfg *config.Config, w *worker.Worker, st *store.Store, client *gh.Client, log *slog.Logger) *Daemon {
 	return &Daemon{
 		CfgPath: cfg.Path, W: w, Store: st, GH: client, Log: log, cfg: cfg,
-		busy: map[string]string{},
-		sem:  make(chan struct{}, cfg.MaxConcurrentTasks),
-		kick: make(chan struct{}, 1),
+		busy:   map[string]string{},
+		queued: map[string]time.Time{},
+		sem:    make(chan struct{}, cfg.MaxConcurrentTasks),
+		kick:   make(chan struct{}, 1),
 	}
 }
 
@@ -63,6 +69,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
+	usr1 := make(chan os.Signal, 1)
+	signal.Notify(usr1, syscall.SIGUSR1)
+	defer signal.Stop(usr1)
 
 	cfg := d.config()
 	d.Log.Info("codebot started", "repos", len(cfg.Repos), "poll", cfg.PollInterval.D(),
@@ -76,6 +85,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		case <-hup:
 			d.reload()
 			continue
+		case <-usr1:
+			d.draining.Store(true)
+			d.Log.Info("draining: no new tasks; will exit when running tasks finish")
 		case <-d.kick:
 			if !timer.Stop() {
 				select {
@@ -85,9 +97,18 @@ func (d *Daemon) Run(ctx context.Context) error {
 			}
 		case <-timer.C:
 		}
-		wait := d.pass(ctx)
-		timer.Reset(wait)
+		if d.draining.Load() && d.idle() {
+			d.Log.Info("drained; exiting")
+			return nil
+		}
+		timer.Reset(d.pass(ctx))
 	}
+}
+
+func (d *Daemon) idle() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.busy) == 0
 }
 
 func (d *Daemon) shutdown() error {
@@ -128,10 +149,24 @@ func (d *Daemon) reload() {
 	}
 }
 
+// candidate is a PR whose next action is a task that isn't running.
+type candidate struct {
+	key     string
+	repo    config.Repo
+	perm    model.Permission
+	in      reconcile.Input
+	dec     reconcile.Decision
+	since   time.Time // when it was first seen waiting for a slot
+	lastRun time.Time // when its last task finished (zero: never)
+}
+
 // pass reconciles every PR once and returns how long to wait before the next.
+// Non-task actions happen inline. Task candidates from all repos are then
+// started oldest-waiting first, so no repo or PR can hog the slots.
 func (d *Daemon) pass(ctx context.Context) time.Duration {
 	cfg := d.config()
 	wait := cfg.PollInterval.D()
+	var cands []candidate
 	for _, repo := range cfg.Repos {
 		if ctx.Err() != nil {
 			return wait
@@ -142,8 +177,11 @@ func (d *Daemon) pass(ctx context.Context) time.Duration {
 			continue
 		}
 		for _, pr := range snap.PRs {
-			if err := d.handle(ctx, repo, snap.Permission, pr); err != nil {
+			c, err := d.evaluate(ctx, repo, snap.Permission, pr)
+			if err != nil {
 				d.Log.Error("acting on PR", "pr", key(repo, pr.Number), "err", err)
+			} else if c != nil {
+				cands = append(cands, *c)
 			}
 		}
 		if rl.Remaining > 0 && rl.Remaining < 200 {
@@ -153,20 +191,56 @@ func (d *Daemon) pass(ctx context.Context) time.Duration {
 			}
 		}
 	}
+
+	// Forget queue positions of PRs that no longer want a task.
+	d.mu.Lock()
+	want := map[string]bool{}
+	for _, c := range cands {
+		want[c.key] = true
+	}
+	for k := range d.queued {
+		if !want[k] {
+			delete(d.queued, k)
+		}
+	}
+	d.mu.Unlock()
+
+	sortCandidates(cands)
+	for _, c := range cands {
+		if ctx.Err() != nil {
+			break
+		}
+		if err := d.startOrQueue(ctx, c); err != nil {
+			d.Log.Error("acting on PR", "pr", c.key, "err", err)
+		}
+	}
 	return wait
+}
+
+// sortCandidates orders by time waiting, then by time since the PR last had
+// a task (never-touched PRs first).
+func sortCandidates(cs []candidate) {
+	sort.SliceStable(cs, func(i, j int) bool {
+		if !cs[i].since.Equal(cs[j].since) {
+			return cs[i].since.Before(cs[j].since)
+		}
+		return cs[i].lastRun.Before(cs[j].lastRun)
+	})
 }
 
 func key(repo config.Repo, n int) string { return fmt.Sprintf("%s#%d", repo.FullName(), n) }
 
-func (d *Daemon) handle(ctx context.Context, repo config.Repo, perm model.Permission, pr model.PR) error {
+// evaluate decides for one PR, acts on non-task decisions, and returns a
+// candidate if the PR is waiting to start a task.
+func (d *Daemon) evaluate(ctx context.Context, repo config.Repo, perm model.Permission, pr model.PR) (*candidate, error) {
 	k := key(repo, pr.Number)
 	st, err := d.Store.PR(repo.FullName(), pr.Number)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	threads, err := d.Store.Threads(repo.FullName(), pr.Number)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	d.mu.Lock()
 	running := d.busy[k]
@@ -176,44 +250,68 @@ func (d *Daemon) handle(ctx context.Context, repo config.Repo, perm model.Permis
 		BotUser: d.W.BotUser, Perm: perm, Running: running,
 	}
 	dec := reconcile.Decide(in)
-	if dec.Action != reconcile.ActWait && dec.Action != reconcile.ActDone && dec.Action != reconcile.ActSkip {
-		d.Log.Debug("decision", "pr", k, "action", dec.Action, "reason", dec.Reason)
-	}
 	if !dec.Action.IsTask() {
-		return d.W.Act(ctx, repo, perm, in, dec, worker.ActOptions{})
+		return nil, d.W.Act(ctx, repo, perm, in, dec, worker.ActOptions{})
 	}
-
 	if last, err := d.Store.LastFailure(repo.FullName(), pr.Number, string(dec.Action)); err != nil {
-		return err
+		return nil, err
 	} else if !last.IsZero() && time.Since(last) < repo.Policy.Limits.RetryBackoff.D() {
 		// Failed recently: back off before retrying.
-		return d.W.Act(ctx, repo, perm, in, dec, worker.ActOptions{NoTasks: true})
+		return nil, d.W.Act(ctx, repo, perm, in, dec, worker.ActOptions{NoTasks: true})
 	}
-	select {
-	case d.sem <- struct{}{}:
-	default:
-		// No free slot: keep labels current (shows as queued); start later.
-		return d.W.Act(ctx, repo, perm, in, dec, worker.ActOptions{NoTasks: true})
+	lastRun, err := d.Store.LastTaskFinished(repo.FullName(), pr.Number)
+	if err != nil {
+		return nil, err
 	}
 	d.mu.Lock()
-	d.busy[k] = string(dec.Action)
+	since, ok := d.queued[k]
+	if !ok {
+		since = time.Now()
+		d.queued[k] = since
+	}
 	d.mu.Unlock()
-	d.Log.Info("starting task", "pr", k, "task", dec.Action, "reason", dec.Reason)
+	return &candidate{key: k, repo: repo, perm: perm, in: in, dec: dec, since: since, lastRun: lastRun}, nil
+}
+
+// startOrQueue starts a candidate's task if a slot is free (and the daemon
+// isn't draining); otherwise it only updates labels so the PR shows as queued.
+func (d *Daemon) startOrQueue(ctx context.Context, c candidate) error {
+	acquired := false
+	if !d.draining.Load() {
+		select {
+		case d.sem <- struct{}{}:
+			acquired = true
+		default:
+		}
+	}
+	if !acquired {
+		return d.W.Act(ctx, c.repo, c.perm, c.in, c.dec, worker.ActOptions{NoTasks: true})
+	}
+	d.mu.Lock()
+	d.busy[c.key] = string(c.dec.Action)
+	delete(d.queued, c.key)
+	d.mu.Unlock()
+	d.Log.Info("starting task", "pr", c.key, "task", c.dec.Action, "reason", c.dec.Reason,
+		"waited", time.Since(c.since).Round(time.Second))
 	d.wg.Add(1)
 	go func() {
 		defer func() {
 			d.mu.Lock()
-			delete(d.busy, k)
+			delete(d.busy, c.key)
+			idle := len(d.busy) == 0
 			d.mu.Unlock()
 			<-d.sem
 			d.wg.Done()
+			if idle && d.draining.Load() {
+				d.Log.Info("drained: no tasks running")
+			}
 			select { // re-poll soon to pick up the result
 			case d.kick <- struct{}{}:
 			default:
 			}
 		}()
-		if err := d.W.Act(ctx, repo, perm, in, dec, worker.ActOptions{}); err != nil {
-			d.Log.Error("task ended with error", "pr", k, "task", dec.Action, "err", err)
+		if err := d.W.Act(ctx, c.repo, c.perm, c.in, c.dec, worker.ActOptions{}); err != nil {
+			d.Log.Error("task ended with error", "pr", c.key, "task", c.dec.Action, "err", err)
 		}
 	}()
 	return nil

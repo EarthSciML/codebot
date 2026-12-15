@@ -317,3 +317,15 @@ func (s *Store) LastFailure(repo string, number int, kind string) (time.Time, er
 	}
 	return time.Unix(fin, 0), err
 }
+
+// LastTaskFinished returns when the PR's most recent finished task ended,
+// or zero time if it never had one.
+func (s *Store) LastTaskFinished(repo string, number int) (time.Time, error) {
+	var fin sql.NullInt64
+	err := s.db.QueryRow(`SELECT MAX(finished_at) FROM tasks WHERE repo=? AND number=? AND finished_at > 0`,
+		repo, number).Scan(&fin)
+	if err != nil || !fin.Valid {
+		return time.Time{}, err
+	}
+	return time.Unix(fin.Int64, 0), nil
+}

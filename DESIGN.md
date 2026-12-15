@@ -291,7 +291,12 @@ scripts/start-tmux.sh                 # build + start `codebot run` in tmux wind
 bin/codebot status                    # what every PR is waiting on; recent tasks
 tail -f <data_dir>/logs/codebot.log   # daemon log; per-task prompts/transcripts in <data_dir>/tasks/<id>/
 kill -HUP <pid>                       # reload codebot.yaml (policies, repo list)
+kill -USR1 <pid>                      # drain: start no new tasks, exit when running ones finish
 ```
+**Scheduling.** Each pass collects every PR whose next step is a task, across all repos,
+and fills free slots oldest-waiting first (ties: the PR that has gone longest without a
+task). A PR that just finished a task re-joins the back of the queue, so one busy repo
+or PR can't starve the others.
 Ctrl-C (or Slurm's SIGTERM) stops it: running codex tasks are killed and recorded as
 aborted; they are redone on the next start. A failed task is retried after
 `limits.retry_backoff`, and after `limits.max_task_failures` failures the PR is stuck.
