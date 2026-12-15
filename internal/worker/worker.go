@@ -28,12 +28,13 @@ type Worker struct {
 
 	labelsMu    sync.Mutex
 	labelsReady map[string]bool
+	botID       int64
 }
 
 // Implemented reports whether an action can be carried out by this build.
 func Implemented(a reconcile.Action) bool {
 	switch a {
-	case reconcile.ActFixReview, reconcile.ActFixCI, reconcile.ActResolveConflicts:
+	case reconcile.ActFixCI, reconcile.ActResolveConflicts:
 		return false
 	}
 	return true
@@ -41,20 +42,26 @@ func Implemented(a reconcile.Action) bool {
 
 // ActOptions tunes Act.
 type ActOptions struct {
-	NoPost bool // run tasks but post nothing and change nothing on GitHub or in PR state
+	// NoPost runs tasks but posts nothing, pushes nothing, and changes
+	// nothing on GitHub or in PR state.
+	NoPost bool
+	// NoTasks applies labels/state/approval/stuck but starts no tasks.
+	NoTasks bool
 }
 
 // Act carries out one decision for one PR. Tasks run synchronously.
 func (w *Worker) Act(ctx context.Context, repo config.Repo, perm model.Permission, in reconcile.Input, d reconcile.Decision, opt ActOptions) error {
 	pr := in.PR
 	log := w.Log.With("pr", prRef(repo, pr), "action", d.Action)
-	if !Implemented(d.Action) {
-		log.Info("action not implemented yet; skipping", "reason", d.Reason)
+	if d.Action.IsTask() && (opt.NoTasks || !Implemented(d.Action)) {
+		if !Implemented(d.Action) {
+			log.Info("action not implemented yet; skipping", "reason", d.Reason)
+		}
 		return nil
 	}
 	if opt.NoPost {
-		if d.Action == reconcile.ActReview {
-			return w.runReview(ctx, repo, in, d, opt, log)
+		if d.Action.IsTask() {
+			return w.runTask(ctx, repo, in, d, opt, log)
 		}
 		log.Info("no-post: would act", "reason", d.Reason, "labels", d.Labels)
 		return nil
@@ -88,55 +95,94 @@ func (w *Worker) Act(ctx context.Context, repo config.Repo, perm model.Permissio
 			return err
 		}
 	}
-	switch d.Action {
-	case reconcile.ActApprove:
+	switch {
+	case d.Action == reconcile.ActApprove:
 		log.Info("approved", "head", pr.Head.OID)
-	case reconcile.ActReview:
-		return w.runReview(ctx, repo, in, d, opt, log)
+	case d.Action.IsTask():
+		return w.runTask(ctx, repo, in, d, opt, log)
 	}
 	return nil
 }
 
-func (w *Worker) runReview(ctx context.Context, repo config.Repo, in reconcile.Input, d reconcile.Decision, opt ActOptions, log *slog.Logger) error {
+// runTask runs one codex task with its bookkeeping: task record, budget
+// counters, PR state, and removing the progress label afterwards.
+func (w *Worker) runTask(ctx context.Context, repo config.Repo, in reconcile.Input, d reconcile.Decision, opt ActOptions, log *slog.Logger) error {
 	pr := in.PR
-	taskID, err := w.Store.StartTask(repo.FullName(), pr.Number, string(d.Action), pr.Head.OID)
-	if err != nil {
-		return err
-	}
-	res, err := w.Review(ctx, repo, pr, d.State.LastReviewedSHA, taskID, !opt.NoPost)
-	status, result := store.TaskSucceeded, ""
-	switch {
-	case errors.Is(err, ErrRaced), errors.Is(err, context.Canceled):
-		status, result = store.TaskAborted, err.Error()
-		log.Warn("review aborted", "err", err)
-	case err != nil:
-		status, result = store.TaskFailed, err.Error()
-		log.Error("review failed", "err", err)
-	case res.Posted:
-		result = fmt.Sprintf(`{"findings":%d,"url":%q}`, res.Findings, res.ReviewURL)
-		log.Info("review posted", "findings", res.Findings, "url", res.ReviewURL)
-	default:
-		result = fmt.Sprintf(`{"findings":%d,"posted":false}`, res.Findings)
-		log.Info("review not posted (no-post)", "findings", res.Findings, "payload", res.TaskDir+"/review.json")
-	}
-	if ferr := w.Store.FinishTask(taskID, status, result); ferr != nil {
-		return ferr
-	}
-	if status == store.TaskSucceeded && !opt.NoPost {
-		st := d.State
-		st.LastReviewedSHA = pr.Head.OID
+	post := !opt.NoPost
+	st := d.State
+	if post {
+		// Count the attempt up front so crashes and failures use up budget too.
+		switch d.Action {
+		case reconcile.ActFixReview:
+			st.Rounds++
+		case reconcile.ActFixCI:
+			st.CIAttempts++
+			st.LastCISignature = d.CISignature
+		case reconcile.ActResolveConflicts:
+			st.ConflictAttempts++
+		}
 		if err := w.Store.SavePR(st); err != nil {
 			return err
 		}
 	}
-	if !opt.NoPost && in.Perm.CanLabel() {
-		// The task is over either way; drop the progress label.
-		if err := w.GH.RemoveLabel(ctx, repo.Owner, repo.Name, pr.Number, repo.Policy.Labels.Reviewing); err != nil {
-			log.Warn("removing reviewing label", "err", err)
+	taskID, err := w.Store.StartTask(repo.FullName(), pr.Number, string(d.Action), pr.Head.OID)
+	if err != nil {
+		return err
+	}
+
+	var result string
+	switch d.Action {
+	case reconcile.ActReview:
+		var res *ReviewResult
+		if res, err = w.Review(ctx, repo, pr, st.LastReviewedSHA, taskID, post); err == nil {
+			result = fmt.Sprintf(`{"findings":%d,"posted":%v,"url":%q,"dir":%q}`, res.Findings, res.Posted, res.ReviewURL, res.TaskDir)
+			log.Info("review done", "findings", res.Findings, "posted", res.Posted, "url", res.ReviewURL, "dir", res.TaskDir)
+			if post {
+				st.LastReviewedSHA = pr.Head.OID
+			}
+		}
+	case reconcile.ActFixReview:
+		var res *FixResult
+		if res, err = w.FixReview(ctx, repo, pr, d.Threads, taskID, post); err == nil {
+			result = fmt.Sprintf(`{"commit":%q,"files":%d,"fixed":%d,"declined":%d,"needs_human":%d,"pushed":%v,"dir":%q}`,
+				res.CommitSHA, len(res.Files), res.Fixed, res.Declined, res.NeedHuman, res.Pushed, res.TaskDir)
+			log.Info("fix-review done", "commit", res.CommitSHA, "files", len(res.Files), "fixed", res.Fixed,
+				"declined", res.Declined, "needs_human", res.NeedHuman, "pushed", res.Pushed, "dir", res.TaskDir)
+		}
+	default:
+		err = fmt.Errorf("task %s not implemented", d.Action)
+	}
+
+	status := store.TaskSucceeded
+	switch {
+	case errors.Is(err, ErrRaced), errors.Is(err, context.Canceled):
+		status, result = store.TaskAborted, err.Error()
+		log.Warn("task aborted", "err", err)
+	case err != nil:
+		status, result = store.TaskFailed, err.Error()
+		log.Error("task failed", "err", err)
+	}
+	if ferr := w.Store.FinishTask(taskID, status, result); ferr != nil {
+		return ferr
+	}
+	if post {
+		if status == store.TaskSucceeded {
+			if err := w.Store.SavePR(st); err != nil {
+				return err
+			}
+		}
+		if in.Perm.CanLabel() {
+			label := repo.Policy.Labels.Fixing
+			if d.Action == reconcile.ActReview {
+				label = repo.Policy.Labels.Reviewing
+			}
+			if err := w.GH.RemoveLabel(context.WithoutCancel(ctx), repo.Owner, repo.Name, pr.Number, label); err != nil {
+				log.Warn("removing progress label", "err", err)
+			}
 		}
 	}
 	if status == store.TaskFailed {
-		return fmt.Errorf("review %s: %s", prRef(repo, pr), result)
+		return fmt.Errorf("%s %s: %s", d.Action, prRef(repo, pr), result)
 	}
 	return nil
 }
@@ -146,7 +192,7 @@ func (w *Worker) markStuck(ctx context.Context, repo config.Repo, perm model.Per
 	st.StuckReason, st.StuckHead = reason, pr.Head.OID
 	if perm.CanLabel() {
 		plan := reconcile.LabelPlan{Add: []string{l.Stuck}}
-		for _, x := range []string{l.Reviewing, l.Fixing, l.Approved} {
+		for _, x := range []string{l.ChangesRequested, l.Reviewing, l.Fixing, l.Approved} {
 			if pr.HasLabel(x) {
 				plan.Remove = append(plan.Remove, x)
 			}
@@ -169,10 +215,11 @@ func (w *Worker) markStuck(ctx context.Context, repo config.Repo, perm model.Per
 }
 
 var labelColors = map[string][2]string{
-	"reviewing": {"fbca04", "Codebot is reviewing this PR"},
-	"fixing":    {"1d76db", "Codebot is pushing fixes to this PR"},
-	"approved":  {"0e8a16", "Codebot: reviewed, findings fixed, CI green"},
-	"stuck":     {"d93f0b", "Codebot gave up; needs a human"},
+	"changes_requested": {"e99695", "Codebot: findings, failing CI or conflicts outstanding"},
+	"reviewing":         {"fbca04", "Codebot is reviewing this PR"},
+	"fixing":            {"1d76db", "Codebot is pushing fixes to this PR"},
+	"approved":          {"0e8a16", "Codebot: reviewed, findings fixed, CI green"},
+	"stuck":             {"d93f0b", "Codebot gave up; needs a human"},
 }
 
 func (w *Worker) applyLabels(ctx context.Context, repo config.Repo, pr model.PR, plan reconcile.LabelPlan, log *slog.Logger) error {
@@ -206,7 +253,7 @@ func (w *Worker) ensureLabels(ctx context.Context, repo config.Repo, log *slog.L
 	}
 	l := repo.Policy.Labels
 	ok := true
-	for role, name := range map[string]string{"reviewing": l.Reviewing, "fixing": l.Fixing, "approved": l.Approved, "stuck": l.Stuck} {
+	for role, name := range map[string]string{"changes_requested": l.ChangesRequested, "reviewing": l.Reviewing, "fixing": l.Fixing, "approved": l.Approved, "stuck": l.Stuck} {
 		c := labelColors[role]
 		if err := w.GH.EnsureLabel(ctx, repo.Owner, repo.Name, name, c[0], c[1]); err != nil {
 			log.Warn("creating label", "label", name, "err", err)

@@ -137,6 +137,9 @@ type CodexSettings struct {
 	Sandbox         string   `yaml:"sandbox,omitempty"`
 	Network         *bool    `yaml:"network,omitempty"`
 	ExtraArgs       []string `yaml:"extra_args,omitempty"`
+	// WritableDirs are extra directories codex may write in workspace-write
+	// mode (e.g. ~/.julia, ~/.cargo for package caches). ~ is expanded.
+	WritableDirs []string `yaml:"writable_dirs,omitempty"`
 }
 
 type Codex struct {
@@ -172,15 +175,19 @@ func (c Codex) ForTask(kind string) CodexSettings {
 	if t.ExtraArgs != nil {
 		out.ExtraArgs = t.ExtraArgs
 	}
+	out.WritableDirs = t.WritableDirs
 	return out
 }
 
 type Labels struct {
-	Reviewing     string `yaml:"reviewing"`
-	Fixing        string `yaml:"fixing"`
-	Approved      string `yaml:"approved"`
-	Stuck         string `yaml:"stuck"`
-	CreateMissing bool   `yaml:"create_missing"`
+	// ChangesRequested stays on while the PR has outstanding work (unresolved
+	// findings, failing CI, conflicts) and is neither approved nor stuck.
+	ChangesRequested string `yaml:"changes_requested"`
+	Reviewing        string `yaml:"reviewing"`
+	Fixing           string `yaml:"fixing"`
+	Approved         string `yaml:"approved"`
+	Stuck            string `yaml:"stuck"`
+	CreateMissing    bool   `yaml:"create_missing"`
 }
 
 type Commit struct {
@@ -241,11 +248,12 @@ func BuiltinPolicy() Policy {
 			},
 		},
 		Labels: Labels{
-			Reviewing:     "bot reviewing",
-			Fixing:        "bot fixing",
-			Approved:      "bot approved",
-			Stuck:         "bot stuck",
-			CreateMissing: true,
+			ChangesRequested: "bot changes requested",
+			Reviewing:        "bot reviewing",
+			Fixing:           "bot fixing",
+			Approved:         "bot approved",
+			Stuck:            "bot stuck",
+			CreateMissing:    true,
 		},
 		Commit: Commit{AuthorName: "", AuthorEmail: "", Trailer: "Codebot-Task"},
 	}
@@ -510,15 +518,15 @@ func validatePolicy(where string, p Policy) []string {
 		}
 	}
 	l := p.Labels
-	names := []string{l.Reviewing, l.Fixing, l.Approved, l.Stuck}
+	names := []string{l.ChangesRequested, l.Reviewing, l.Fixing, l.Approved, l.Stuck}
 	for _, n := range names {
 		if strings.TrimSpace(n) == "" {
-			add("labels: reviewing, fixing, approved and stuck must all be set")
+			add("labels: changes_requested, reviewing, fixing, approved and stuck must all be set")
 			break
 		}
 	}
 	if len(dedupe(lower(names))) != len(names) {
-		add("labels: reviewing, fixing, approved and stuck must be distinct")
+		add("labels: changes_requested, reviewing, fixing, approved and stuck must be distinct")
 	}
 	if p.Commit.Trailer == "" || strings.ContainsAny(p.Commit.Trailer, ": \n") {
 		add("commit.trailer must be a non-empty token without spaces or colons")

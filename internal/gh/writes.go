@@ -91,3 +91,28 @@ func (c *Client) EnsureLabel(ctx context.Context, owner, name, label, color, des
 	}
 	return err
 }
+
+// ReplyToThread adds a reply to a pull request review thread.
+func (c *Client) ReplyToThread(ctx context.Context, threadID, body string) error {
+	var out struct{}
+	return c.GraphQL(ctx, `mutation($id: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $id, body: $body}) { comment { id } }
+}`, map[string]any{"id": threadID, "body": body}, &out)
+}
+
+// ResolveThread marks a review thread resolved.
+func (c *Client) ResolveThread(ctx context.Context, threadID string) error {
+	var out struct{}
+	return c.GraphQL(ctx, `mutation($id: ID!) {
+  resolveReviewThread(input: {threadId: $id}) { thread { isResolved } }
+}`, map[string]any{"id": threadID}, &out)
+}
+
+// UserID returns the numeric id of a login (for noreply commit emails).
+func (c *Client) UserID(ctx context.Context, login string) (int64, error) {
+	var out struct {
+		ID int64 `json:"id"`
+	}
+	err := c.REST(ctx, http.MethodGet, "/users/"+url.PathEscape(login), nil, &out)
+	return out.ID, err
+}

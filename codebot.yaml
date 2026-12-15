@@ -51,11 +51,13 @@ defaults:
     extra_args: []
     tasks:
       review:            {sandbox: read-only}
-      fix-review:        {sandbox: workspace-write, network: true}
-      fix-ci:            {sandbox: workspace-write, network: true}
-      resolve-conflicts: {sandbox: workspace-write, network: true}
+      # writable_dirs: extra dirs codex may write (package caches), e.g. [~/.julia, ~/.cargo]
+      fix-review:        {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup]}
+      fix-ci:            {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup]}
+      resolve-conflicts: {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup]}
   prompts_dir: ""                             # empty = built-in prompts
   labels:
+    changes_requested: "bot changes requested"   # on while findings/CI/conflicts are outstanding
     reviewing: "bot reviewing"
     fixing:    "bot fixing"
     approved:  "bot approved"

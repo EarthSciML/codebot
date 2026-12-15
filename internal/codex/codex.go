@@ -59,8 +59,11 @@ func (r Run) Args(schemaPath, outPath string) []string {
 	if s.Sandbox == "workspace-write" && s.Network != nil {
 		args = append(args, "-c", "sandbox_workspace_write.network_access="+strconv.FormatBool(*s.Network))
 	}
-	for _, d := range r.AddDirs {
-		args = append(args, "--add-dir", d)
+	if s.Sandbox == "workspace-write" {
+		dirs := append([]string{filepath.Join(r.TaskDir, "tmp")}, r.AddDirs...)
+		for _, d := range append(dirs, s.WritableDirs...) {
+			args = append(args, "--add-dir", expandHome(d))
+		}
 	}
 	args = append(args, s.ExtraArgs...)
 	return append(args, "-") // prompt on stdin
@@ -86,6 +89,9 @@ func (r Run) Exec(ctx context.Context) (*Result, error) {
 		return nil, err
 	}
 	os.Remove(outPath)
+	if err := os.MkdirAll(filepath.Join(r.TaskDir, "tmp"), 0o755); err != nil {
+		return nil, err
+	}
 
 	tf, err := os.Create(transcript)
 	if err != nil {
@@ -152,17 +158,29 @@ func Env(taskDir string) []string {
 		k, _, _ := strings.Cut(kv, "=")
 		switch {
 		case k == "GH_TOKEN", k == "GITHUB_TOKEN", k == "GH_ENTERPRISE_TOKEN", k == "GITHUB_ENTERPRISE_TOKEN",
-			k == "GH_CONFIG_DIR", k == "SSH_AUTH_SOCK", strings.HasPrefix(k, "GIT_CONFIG"):
+			k == "GH_CONFIG_DIR", k == "SSH_AUTH_SOCK", k == "TMPDIR", strings.HasPrefix(k, "GIT_CONFIG"):
 			continue
 		}
 		out = append(out, kv)
 	}
+	tmp := filepath.Join(taskDir, "tmp")
+	os.MkdirAll(tmp, 0o755)
 	return append(out,
 		"GH_CONFIG_DIR="+ghDir,
+		"TMPDIR="+tmp, // keep builds out of RAM-backed /tmp
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_ASKPASS=true",
 		"GIT_SSH_COMMAND=false",
 	)
+}
+
+func expandHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if h, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(h, strings.TrimPrefix(p, "~"))
+		}
+	}
+	return p
 }
 
 func tail(path string, n int) string {

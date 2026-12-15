@@ -402,30 +402,51 @@ func cmdOnce(ctx context.Context, args []string) error {
 	}
 
 	var failures []string
-	for _, r := range e.cfg.Repos {
-		if onlyRepo != "" && !strings.EqualFold(onlyRepo, r.FullName()) {
-			continue
-		}
-		snap, evs, err := e.evaluate(ctx, r, onlyNum)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("== %s (permission %s%s)\n", r.FullName(), snap.Permission, permNote(snap.Permission))
-		if onlyNum != 0 && len(evs) == 0 {
-			fmt.Printf("   #%d is not an open PR\n", onlyNum)
-		}
-		for _, ev := range evs {
-			printDecision(ev)
-			if *dry {
+	ranTask := false
+	pass := func(settle bool) error {
+		for _, r := range e.cfg.Repos {
+			if onlyRepo != "" && !strings.EqualFold(onlyRepo, r.FullName()) {
 				continue
 			}
-			if err := w.Act(ctx, r, snap.Permission, ev.in, ev.dec, worker.ActOptions{NoPost: *noPost}); err != nil {
-				failures = append(failures, err.Error())
-				fmt.Fprintf(os.Stderr, "   ERROR: %v\n", err)
+			snap, evs, err := e.evaluate(ctx, r, onlyNum)
+			if err != nil {
+				return err
 			}
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if !settle {
+				fmt.Printf("== %s (permission %s%s)\n", r.FullName(), snap.Permission, permNote(snap.Permission))
+				if onlyNum != 0 && len(evs) == 0 {
+					fmt.Printf("   #%d is not an open PR\n", onlyNum)
+				}
 			}
+			for _, ev := range evs {
+				if !settle {
+					printDecision(ev)
+				}
+				if *dry {
+					continue
+				}
+				if ev.dec.Action.IsTask() && worker.Implemented(ev.dec.Action) {
+					ranTask = true
+				}
+				opt := worker.ActOptions{NoPost: *noPost, NoTasks: settle}
+				if err := w.Act(ctx, r, snap.Permission, ev.in, ev.dec, opt); err != nil {
+					failures = append(failures, err.Error())
+					fmt.Fprintf(os.Stderr, "   ERROR: %v\n", err)
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+			}
+		}
+		return nil
+	}
+	if err := pass(false); err != nil {
+		return err
+	}
+	if ranTask && !*dry && !*noPost {
+		// Bring labels and state up to date with what the tasks did.
+		if err := pass(true); err != nil {
+			return err
 		}
 	}
 	if len(failures) > 0 {

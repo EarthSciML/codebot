@@ -12,13 +12,14 @@ import (
 
 func TestArgs(t *testing.T) {
 	net := true
-	r := Run{Dir: "/wt", Settings: config.CodexSettings{
+	r := Run{Dir: "/wt", TaskDir: "/task", Settings: config.CodexSettings{
 		Model: "m", ReasoningEffort: "xhigh", Sandbox: "workspace-write", Network: &net, ExtraArgs: []string{"--x"},
+		WritableDirs: []string{"/cache"},
 	}}
 	got := strings.Join(r.Args("/s.json", "/o.json"), " ")
 	for _, want := range []string{"exec --model m --sandbox workspace-write --cd /wt",
 		"--output-schema /s.json", "--output-last-message /o.json", "-c model_reasoning_effort=xhigh",
-		"-c sandbox_workspace_write.network_access=true", "--x -"} {
+		"-c sandbox_workspace_write.network_access=true", "--add-dir /task/tmp --add-dir /cache", "--x -"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("args %q missing %q", got, want)
 		}

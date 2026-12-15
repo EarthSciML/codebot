@@ -370,17 +370,18 @@ func planLabels(in Input, d Decision) LabelPlan {
 	if d.Action.IsTask() {
 		running = string(d.Action)
 	}
+	stuck := d.Action == ActStuck || d.Action == ActMarkStuck
 	want := map[string]bool{
-		l.Reviewing: running == config.TaskReview,
-		l.Fixing:    running != "" && running != config.TaskReview,
-		l.Approved:  d.Action == ActApprove || d.Action == ActDone,
+		l.Reviewing:        running == config.TaskReview,
+		l.Fixing:           running != "" && running != config.TaskReview,
+		l.Approved:         d.Action == ActApprove || d.Action == ActDone,
+		l.ChangesRequested: !stuck && hasOutstanding(in),
 	}
-	if d.Action == ActStuck {
-		// Leave labels alone except clearing stale progress/approval labels.
+	if stuck {
 		want[l.Reviewing], want[l.Fixing], want[l.Approved] = false, false, false
 	}
 	var p LabelPlan
-	for _, name := range []string{l.Reviewing, l.Fixing, l.Approved} {
+	for _, name := range []string{l.ChangesRequested, l.Reviewing, l.Fixing, l.Approved} {
 		has := in.PR.HasLabel(name)
 		if want[name] && !has {
 			p.Add = append(p.Add, name)
@@ -392,6 +393,21 @@ func planLabels(in Input, d Decision) LabelPlan {
 		p.Add = append(p.Add, l.Stuck)
 	}
 	return p
+}
+
+// hasOutstanding reports whether the PR has known work left: unresolved
+// actionable threads, failing checks, or a merge conflict. It ignores the
+// action order, so the label stays put while e.g. a new commit is reviewed.
+func hasOutstanding(in Input) bool {
+	if in.PR.Mergeable == model.Conflicting {
+		return true
+	}
+	pending, blocked := classifyThreads(in)
+	if len(pending)+len(blocked) > 0 {
+		return true
+	}
+	failed, _, _ := evalChecks(in.PR.Checks, in.Policy.CI)
+	return len(failed) > 0
 }
 
 func compileAll(res []string) []*regexp.Regexp {

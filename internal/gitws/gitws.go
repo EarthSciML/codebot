@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -22,6 +23,8 @@ import (
 type Workspace struct {
 	dataDir string
 	token   string
+	// RemoteBase is prepended to owner/name to form clone/push URLs.
+	RemoteBase string
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex // per-mirror lock
@@ -29,7 +32,7 @@ type Workspace struct {
 
 // New returns a workspace rooted at dataDir.
 func New(dataDir, token string) *Workspace {
-	return &Workspace{dataDir: dataDir, token: token, locks: map[string]*sync.Mutex{}}
+	return &Workspace{dataDir: dataDir, token: token, RemoteBase: "https://github.com/", locks: map[string]*sync.Mutex{}}
 }
 
 func (w *Workspace) mirrorPath(fullName string) string {
@@ -109,7 +112,7 @@ func (w *Workspace) Sync(ctx context.Context, fullName string, number int, baseR
 		if err := os.MkdirAll(filepath.Dir(mirror), 0o755); err != nil {
 			return "", "", err
 		}
-		url := "https://github.com/" + fullName + ".git"
+		url := w.RemoteBase + fullName + ".git"
 		if _, err := w.git(ctx, "", nil, "clone", "--bare", "--quiet", url, mirror); err != nil {
 			os.RemoveAll(mirror)
 			return "", "", err
@@ -191,4 +194,61 @@ func (w *Workspace) PruneAll(ctx context.Context) {
 func (wt *Worktree) IsAncestor(ctx context.Context, a, b string) bool {
 	_, err := wt.Git(ctx, "merge-base", "--is-ancestor", a, b)
 	return err == nil
+}
+
+// ErrRejected means a push was refused (usually non-fast-forward: someone
+// else pushed first).
+var ErrRejected = errors.New("push rejected")
+
+// MaxCommitFileBytes caps the size of any single file codebot will commit, as
+// a guard against committing build outputs.
+const MaxCommitFileBytes = 10 << 20
+
+// Identity is a commit author/committer.
+type Identity struct{ Name, Email string }
+
+// CommitAll stages every change in the worktree and commits it. It returns
+// the new commit SHA and the changed paths, or "" if there was nothing to commit.
+func (wt *Worktree) CommitAll(ctx context.Context, who Identity, message string) (string, []string, error) {
+	if _, err := wt.Git(ctx, "add", "-A"); err != nil {
+		return "", nil, err
+	}
+	names, err := wt.Git(ctx, "diff", "--cached", "--name-only", "-z")
+	if err != nil {
+		return "", nil, err
+	}
+	var files []string
+	for _, f := range strings.Split(names, "\x00") {
+		if f != "" {
+			files = append(files, f)
+		}
+	}
+	if len(files) == 0 {
+		return "", nil, nil
+	}
+	for _, f := range files {
+		if fi, err := os.Lstat(filepath.Join(wt.Dir, f)); err == nil && fi.Size() > MaxCommitFileBytes {
+			return "", nil, fmt.Errorf("refusing to commit %s (%d MB); add it to .gitignore or remove it", f, fi.Size()>>20)
+		}
+	}
+	env := []string{
+		"GIT_AUTHOR_NAME=" + who.Name, "GIT_AUTHOR_EMAIL=" + who.Email,
+		"GIT_COMMITTER_NAME=" + who.Name, "GIT_COMMITTER_EMAIL=" + who.Email,
+	}
+	if _, err := wt.ws.git(ctx, wt.Dir, env, "commit", "--quiet", "--no-verify", "-m", message); err != nil {
+		return "", nil, err
+	}
+	sha, err := wt.Git(ctx, "rev-parse", "HEAD")
+	return sha, files, err
+}
+
+// Push pushes sha to branch in the head repository (owner/name), never forcing.
+func (wt *Worktree) Push(ctx context.Context, headRepo, branch, sha string) error {
+	url := wt.ws.RemoteBase + headRepo + ".git"
+	_, err := wt.Git(ctx, "push", "--quiet", "--no-verify", url, sha+":refs/heads/"+branch)
+	if err != nil && (strings.Contains(err.Error(), "[rejected]") || strings.Contains(err.Error(), "non-fast-forward") ||
+		strings.Contains(err.Error(), "fetch first")) {
+		return fmt.Errorf("%w: %v", ErrRejected, err)
+	}
+	return err
 }

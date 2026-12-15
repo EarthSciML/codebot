@@ -140,7 +140,7 @@ func TestDecide(t *testing.T) {
 		// threads
 		{name: "bot finding needs fix", in: input(func(in *Input) {
 			in.PR.Threads = []model.Thread{botFinding("T1", "nit"), {ID: "T0", IsResolved: true}}
-		}), want: ActFixReview, addLabel: []string{"bot fixing"},
+		}), want: ActFixReview, addLabel: []string{"bot fixing", "bot changes requested"},
 			check: func(t *testing.T, d Decision) {
 				if len(d.Threads) != 1 || d.Threads[0].ID != "T1" {
 					t.Errorf("threads %+v", d.Threads)
@@ -261,8 +261,25 @@ func TestDecide(t *testing.T) {
 			in.PR.Labels = []string{"bot reviewing"}
 		}), want: ActWait, reason: "review task running"},
 		{name: "finished task label removed", in: input(func(in *Input) {
-			in.PR.Labels = []string{"bot fixing"}
-		}), want: ActApprove, addLabel: []string{"bot approved"}, rmLabel: []string{"bot fixing"}},
+			in.PR.Labels = []string{"bot fixing", "bot changes requested"}
+		}), want: ActApprove, addLabel: []string{"bot approved"}, rmLabel: []string{"bot fixing", "bot changes requested"}},
+		{name: "changes-requested label stays during re-review", in: input(func(in *Input) {
+			in.PR.Threads = []model.Thread{botFinding("T1", "blocking")}
+			in.PR.Head = model.Commit{OID: "new", Message: "x\n\nCodebot-Task: 3"}
+			in.PR.Labels = []string{"bot changes requested"}
+		}), want: ActReview, addLabel: []string{"bot reviewing"}, check: func(t *testing.T, d Decision) {
+			if slices.Contains(d.Labels.Remove, "bot changes requested") {
+				t.Error("changes-requested label should stay while threads are open")
+			}
+		}},
+		{name: "failing CI adds changes-requested", in: input(func(in *Input) {
+			in.PR.Checks = []model.Check{{Name: "t", State: model.CheckFailure}}
+		}), want: ActFixCI, addLabel: []string{"bot changes requested"}},
+		{name: "stuck clears changes-requested", in: input(func(in *Input) {
+			in.PR.Threads = []model.Thread{botFinding("T1", "blocking")}
+			in.State.Rounds = 3
+			in.PR.Labels = []string{"bot changes requested"}
+		}), want: ActMarkStuck, rmLabel: []string{"bot changes requested"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
