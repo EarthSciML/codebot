@@ -421,3 +421,52 @@ func TestLaterRoundFindingsAdvisory(t *testing.T) {
 		t.Errorf("default policy: got %s, want fix-review", d.Action)
 	}
 }
+
+func TestMaintainerAnswers(t *testing.T) {
+	reply := func(th model.Thread, assoc string) model.Thread {
+		th.Comments = append(th.Comments, model.Comment{Author: bot, Body: "🙋 Needs a maintainer's decision."},
+			model.Comment{Author: "someone", Association: assoc, Body: "go with option B"})
+		return th
+	}
+	stuckOn := func(th model.Thread, status store.ThreadStatus) func(*Input) {
+		return func(in *Input) {
+			in.PR.Threads = []model.Thread{th}
+			in.PR.Labels = []string{"bot stuck"}
+			in.State.StuckReason, in.State.Rounds = "1 unresolved thread(s) the bot declined or flagged for a human", 4
+			in.Threads = map[string]store.ThreadRecord{th.ID: {ThreadID: th.ID, Status: status}}
+		}
+	}
+	t.Run("maintainer reply unsticks and fixes", func(t *testing.T) {
+		d := Decide(input(stuckOn(reply(botFinding("a", "blocking"), "MEMBER"), store.ThreadNeedsHuman)))
+		if d.Action != ActFixReview || !d.Unstuck || !d.ClearThreads || d.State.StuckReason != "" || d.State.Rounds != 0 {
+			t.Fatalf("got %s unstuck=%v clear=%v state=%+v", d.Action, d.Unstuck, d.ClearThreads, d.State)
+		}
+		if !slices.Contains(d.Labels.Remove, "bot stuck") {
+			t.Errorf("stuck label not removed: %+v", d.Labels)
+		}
+	})
+	t.Run("outsider reply does nothing", func(t *testing.T) {
+		d := Decide(input(stuckOn(reply(botFinding("a", "blocking"), "NONE"), store.ThreadNeedsHuman)))
+		if d.Action != ActStuck || d.Unstuck {
+			t.Fatalf("got %s unstuck=%v", d.Action, d.Unstuck)
+		}
+	})
+	t.Run("maintainer resolving a declined thread unsticks", func(t *testing.T) {
+		th := botFinding("a", "blocking")
+		th.IsResolved = true
+		d := Decide(input(stuckOn(th, store.ThreadDeclined)))
+		if !d.Unstuck || d.Action != ActApprove {
+			t.Fatalf("got %s unstuck=%v", d.Action, d.Unstuck)
+		}
+	})
+	t.Run("outsider reply doesn't reopen a fixed thread", func(t *testing.T) {
+		th := reply(botFinding("a", "blocking"), "CONTRIBUTOR")
+		d := Decide(input(func(in *Input) {
+			in.PR.Threads = []model.Thread{th}
+			in.Threads = map[string]store.ThreadRecord{"a": {ThreadID: "a", Status: store.ThreadDeclined}}
+		}))
+		if d.Action == ActFixReview {
+			t.Fatalf("outsider reply reopened the thread: %s", d.Action)
+		}
+	})
+}

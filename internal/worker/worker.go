@@ -159,10 +159,10 @@ func (w *Worker) runTask(ctx context.Context, repo config.Repo, in reconcile.Inp
 	case reconcile.ActFixReview:
 		var res *FixResult
 		if res, err = w.FixReview(ctx, repo, pr, d.Threads, taskID, post); err == nil {
-			result = fmt.Sprintf(`{"commit":%q,"files":%d,"fixed":%d,"declined":%d,"needs_human":%d,"pushed":%v,"dir":%q}`,
-				res.CommitSHA, len(res.Files), res.Fixed, res.Declined, res.NeedHuman, res.Pushed, res.TaskDir)
+			result = fmt.Sprintf(`{"commit":%q,"files":%d,"fixed":%d,"declined":%d,"needs_human":%d,"deferred":%d,"pushed":%v,"dir":%q}`,
+				res.CommitSHA, len(res.Files), res.Fixed, res.Declined, res.NeedHuman, len(res.Deferred), res.Pushed, res.TaskDir)
 			log.Info("fix-review done", "commit", res.CommitSHA, "files", len(res.Files), "fixed", res.Fixed,
-				"declined", res.Declined, "needs_human", res.NeedHuman, "pushed", res.Pushed, "dir", res.TaskDir)
+				"declined", res.Declined, "needs_human", res.NeedHuman, "deferred", res.Deferred, "pushed", res.Pushed, "dir", res.TaskDir)
 		}
 	case reconcile.ActResolveConflicts:
 		var res *ConflictResult
@@ -257,7 +257,8 @@ func (w *Worker) markStuck(ctx context.Context, repo config.Repo, perm model.Per
 	}
 	body := fmt.Sprintf("🤖 **Codebot is stuck on this PR** and has stopped working on it.\n\n"+
 		"**Reason:** %s\n\n"+
-		"To have codebot try again, push a new commit or remove the `%s` label.\n\n"+
+		"To have codebot try again, push a new commit or remove the `%s` label. If codebot asked a question in a "+
+		"review thread, a maintainer's reply there (or resolving the thread) also restarts it.\n\n"+
 		"<!-- codebot:stuck head=%s -->", reason, l.Stuck, pr.Head.OID)
 	if err := w.GH.Comment(ctx, repo.Owner, repo.Name, pr.Number, body); err != nil {
 		log.Warn("posting stuck comment", "err", err)

@@ -100,6 +100,7 @@ type Decision struct {
 	State        store.PRState  // state to persist (may equal Input.State)
 	StateChanged bool
 	ClearThreads bool // forget thread records (human push / unstick)
+	Unstuck      bool // a maintainer answered a thread the bot was waiting on: remove the stuck label
 	WaitingForCI bool // only pending/missing checks stand between the PR and approval
 	Labels       LabelPlan
 }
@@ -136,9 +137,15 @@ func decide(in Input) Decision {
 		st = resetBudget(st)
 		d.ClearThreads = true
 	}
+	if (st.StuckReason != "" || pr.HasLabel(pol.Labels.Stuck)) && in.Perm.CanLabel() && answeredThread(in) {
+		// A maintainer replied to a thread the bot declined or asked them
+		// about: act on the answer.
+		st = resetBudget(st)
+		d.ClearThreads, d.Unstuck = true, true
+	}
 	d.State = st
 
-	if pr.HasLabel(pol.Labels.Stuck) {
+	if pr.HasLabel(pol.Labels.Stuck) && !d.Unstuck {
 		d.Action, d.Reason = ActStuck, "stuck label present"
 		if st.StuckReason != "" {
 			d.Reason = "stuck: " + st.StuckReason
@@ -295,6 +302,34 @@ func canPushPR(in Input) bool {
 	return pr.MaintainerCanModify && in.Perm.CanPush()
 }
 
+// maintainerReplied reports whether a thread's last comment is a reply from
+// someone whose comments the bot acts on (not the bot itself). Replies from
+// anyone else don't reopen a thread.
+func maintainerReplied(in Input, t model.Thread) bool {
+	if len(t.Comments) < 2 {
+		return false
+	}
+	last := t.Comments[len(t.Comments)-1]
+	return !strings.EqualFold(last.Author, in.BotUser) &&
+		slices.Contains(in.Policy.Comments.ActOnAuthorAssociations, last.Association)
+}
+
+// answeredThread reports whether a maintainer has answered a thread the bot
+// declined or flagged for a human: by replying to it, or by resolving it
+// (accepting the code as is).
+func answeredThread(in Input) bool {
+	for _, t := range in.PR.Threads {
+		rec, ok := in.Threads[t.ID]
+		if !ok || (rec.Status != store.ThreadDeclined && rec.Status != store.ThreadNeedsHuman) {
+			continue
+		}
+		if t.IsResolved || (in.Policy.Comments.ReplyToThreads && maintainerReplied(in, t)) {
+			return true
+		}
+	}
+	return false
+}
+
 // classifyThreads splits unresolved actionable threads into those the bot
 // should work on now (pending) and those it has already given up on (blocked).
 func classifyThreads(in Input) (pending, blocked []model.Thread) {
@@ -332,9 +367,8 @@ func classifyThreads(in Input) (pending, blocked []model.Thread) {
 		}
 
 		rec, ok := in.Threads[t.ID]
-		if ok && c.ReplyToThreads && len(t.Comments) > 0 &&
-			!strings.EqualFold(t.Comments[len(t.Comments)-1].Author, in.BotUser) {
-			ok = false // someone replied after the bot: look again
+		if ok && c.ReplyToThreads && maintainerReplied(in, t) {
+			ok = false // a maintainer replied after the bot: look again
 		}
 		switch {
 		case !ok:
@@ -432,6 +466,9 @@ func PlanLabels(in Input, d Decision) LabelPlan {
 	}
 	if d.Action == ActMarkStuck && !in.PR.HasLabel(l.Stuck) {
 		p.Add = append(p.Add, l.Stuck)
+	}
+	if d.Unstuck && !stuck && in.PR.HasLabel(l.Stuck) {
+		p.Remove = append(p.Remove, l.Stuck)
 	}
 	return p
 }

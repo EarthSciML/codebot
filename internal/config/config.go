@@ -22,6 +22,9 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// ProjectURL is codebot's home page, linked from what it posts.
+const ProjectURL = "https://github.com/EarthSciML/codebot"
+
 // Duration is a time.Duration written as a Go duration string ("90s", "45m").
 type Duration time.Duration
 

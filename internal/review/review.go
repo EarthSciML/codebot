@@ -229,9 +229,9 @@ func Build(out Output, diff Commentable, p BuildParams) Payload {
 
 	var b strings.Builder
 	if p.SinceSHA != "" {
-		fmt.Fprintf(&b, "### 🤖 Codebot adversarial review of `%.8s..%.8s`\n\n", p.SinceSHA, p.HeadSHA)
+		fmt.Fprintf(&b, "### 🤖 [Codebot](%s) adversarial review of `%.8s..%.8s`\n\n", config.ProjectURL, p.SinceSHA, p.HeadSHA)
 	} else {
-		fmt.Fprintf(&b, "### 🤖 Codebot adversarial review of `%.8s`\n\n", p.HeadSHA)
+		fmt.Fprintf(&b, "### 🤖 [Codebot](%s) adversarial review of `%.8s`\n\n", config.ProjectURL, p.HeadSHA)
 	}
 	if s := strings.TrimSpace(out.Summary); s != "" {
 		b.WriteString(s + "\n\n")

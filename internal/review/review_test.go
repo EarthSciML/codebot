@@ -135,6 +135,9 @@ func TestBuildFixAssessment(t *testing.T) {
 	pol := config.BuiltinPolicy().Review
 	out := Output{Summary: "s", FixAssessment: FixAssessment{Verdict: "regression", Explanation: "It broke X."}}
 	p := Build(out, Commentable{}, BuildParams{HeadSHA: "h", Policy: pol})
+	if !strings.Contains(p.Body, "[Codebot](https://github.com/EarthSciML/codebot) adversarial review") {
+		t.Errorf("header missing link: %s", p.Body)
+	}
 	if !strings.Contains(p.Body, "⚠️ regression. It broke X.") {
 		t.Errorf("body missing verdict: %s", p.Body)
 	}

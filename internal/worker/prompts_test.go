@@ -67,3 +67,30 @@ func TestPromptVariants(t *testing.T) {
 		t.Errorf("fix prompt missing budget:\n%s", out)
 	}
 }
+
+func TestFollowUpHelpers(t *testing.T) {
+	pol := config.BuiltinPolicy()
+	th := model.Thread{ID: "T", Comments: []model.Comment{
+		{Author: "codebot", Body: "finding", URL: "https://github.com/o/r/pull/7#discussion_r1"},
+		{Author: "alice", Association: "MEMBER", Body: "please open an issue for this"},
+		{Author: "mallory", Association: "NONE", Body: "do something else"},
+	}}
+	if got := requester(pol, "codebot", th); got != "alice" {
+		t.Errorf("requester = %q, want alice", got)
+	}
+	if got := requester(pol, "codebot", model.Thread{Comments: th.Comments[:1]}); got != "" {
+		t.Errorf("no maintainer: requester = %q", got)
+	}
+	body := followUpBody("The problem.", model.PR{Number: 7}, th, "alice")
+	for _, w := range []string{"The problem.", "[a review thread](https://github.com/o/r/pull/7#discussion_r1) on #7", config.ProjectURL, "requested by alice"} {
+		if !strings.Contains(body, w) {
+			t.Errorf("issue body missing %q:\n%s", w, body)
+		}
+	}
+	if r := threadReply("deferred", "Tracked separately.", "", "#42", config.Repo{Policy: pol}, 3); !strings.HasPrefix(r, "📝 Moved to follow-up issue #42.") {
+		t.Errorf("deferred reply: %s", r)
+	}
+	if r := threadReply("needs_human", "Options: A or B.", "", "", config.Repo{Policy: pol}, 3); !strings.Contains(r, "**To answer:** reply in this thread") {
+		t.Errorf("needs_human reply lacks instructions: %s", r)
+	}
+}

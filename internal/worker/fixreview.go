@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ctessum/codebot/internal/config"
@@ -16,9 +17,13 @@ import (
 // FixOutput is codex's final message for a fix-review task.
 type FixOutput struct {
 	Threads []struct {
-		ThreadID string `json:"thread_id"`
-		Status   string `json:"status"`
-		Reply    string `json:"reply"`
+		ThreadID      string `json:"thread_id"`
+		Status        string `json:"status"`
+		Reply         string `json:"reply"`
+		FollowUpIssue struct {
+			Title string `json:"title"`
+			Body  string `json:"body"`
+		} `json:"follow_up_issue"`
 	} `json:"threads"`
 	CommitMessage string   `json:"commit_message"`
 	Tests         []string `json:"tests"`
@@ -33,11 +38,16 @@ func fixSchema() map[string]any {
 		"properties": map[string]any{
 			"threads": map[string]any{"type": "array", "items": map[string]any{
 				"type": "object", "additionalProperties": false,
-				"required": []string{"thread_id", "status", "reply"},
+				"required": []string{"thread_id", "status", "reply", "follow_up_issue"},
 				"properties": map[string]any{
 					"thread_id": str,
-					"status":    map[string]any{"type": "string", "enum": []string{"fixed", "declined", "needs_human"}},
+					"status":    map[string]any{"type": "string", "enum": []string{"fixed", "declined", "needs_human", "deferred"}},
 					"reply":     str,
+					"follow_up_issue": map[string]any{
+						"type": "object", "additionalProperties": false,
+						"required":   []string{"title", "body"},
+						"properties": map[string]any{"title": str, "body": str},
+					},
 				},
 			}},
 			"commit_message": str,
@@ -54,6 +64,7 @@ type FixResult struct {
 	Fixed     int
 	Declined  int
 	NeedHuman int
+	Deferred  []string // URLs of follow-up issues opened
 	Pushed    bool
 	TaskDir   string
 }
@@ -130,12 +141,21 @@ func (w *Worker) FixReview(ctx context.Context, repo config.Repo, pr model.PR, t
 		saveShow(ctx, co, sha)
 	}
 	valid := map[string]bool{}
+	byID := map[string]model.Thread{}
 	for _, t := range threads {
 		valid[t.ID] = true
+		byID[t.ID] = t
 	}
-	for _, t := range out.Threads {
+	for i, t := range out.Threads {
+		// Only defer to an issue when a maintainer took part in the thread
+		// (the prompt says only when one asked); otherwise ask a human.
+		if t.Status == "deferred" && (strings.TrimSpace(t.FollowUpIssue.Title) == "" || requester(pol, w.BotUser, byID[t.ThreadID]) == "") {
+			out.Threads[i].Status = "needs_human"
+			t = out.Threads[i]
+		}
 		switch {
 		case !valid[t.ThreadID]:
+		case t.Status == "deferred":
 		case t.Status == "fixed":
 			res.Fixed++
 		case t.Status == "declined":
@@ -166,12 +186,27 @@ func (w *Worker) FixReview(ctx context.Context, repo config.Repo, pr model.PR, t
 			continue
 		}
 		status := store.ThreadStatus(t.Status)
+		issueRef := ""
+		if status == store.ThreadDeferred {
+			th := byID[t.ThreadID]
+			is, err := w.GH.CreateIssue(ctx, repo.Owner, repo.Name, strings.TrimSpace(t.FollowUpIssue.Title),
+				followUpBody(t.FollowUpIssue.Body, pr, th, requester(pol, w.BotUser, th)))
+			if err != nil {
+				w.Log.Warn("creating follow-up issue; asking a human instead", "thread", t.ThreadID, "err", err)
+				status, t.Status = store.ThreadNeedsHuman, "needs_human"
+				res.NeedHuman++
+			} else {
+				issueRef = fmt.Sprintf("#%d", is.Number)
+				res.Deferred = append(res.Deferred, is.HTMLURL)
+				w.Log.Info("opened follow-up issue", "thread", t.ThreadID, "issue", is.HTMLURL)
+			}
+		}
 		if pol.Comments.ReplyToThreads {
-			if err := w.GH.ReplyToThread(ctx, t.ThreadID, threadReply(t.Status, t.Reply, sha, repo, taskID)); err != nil {
+			if err := w.GH.ReplyToThread(ctx, t.ThreadID, threadReply(t.Status, t.Reply, sha, issueRef, repo, taskID)); err != nil {
 				w.Log.Warn("replying to thread", "thread", t.ThreadID, "err", err)
 			}
 		}
-		if status == store.ThreadFixed && pol.Comments.ResolveFixedThreads {
+		if (status == store.ThreadFixed && pol.Comments.ResolveFixedThreads) || status == store.ThreadDeferred {
 			if err := w.GH.ResolveThread(ctx, t.ThreadID); err != nil {
 				w.Log.Warn("resolving thread", "thread", t.ThreadID, "err", err)
 			}
@@ -185,9 +220,33 @@ func (w *Worker) FixReview(ctx context.Context, repo config.Repo, pr model.PR, t
 	return res, nil
 }
 
-func threadReply(status, reply, sha string, repo config.Repo, taskID int64) string {
+// requester returns the login of the last maintainer (a non-bot commenter
+// whose association the bot acts on) in a thread, or "".
+func requester(pol config.Policy, bot string, t model.Thread) string {
+	for i := len(t.Comments) - 1; i >= 0; i-- {
+		c := t.Comments[i]
+		if !strings.EqualFold(c.Author, bot) && slices.Contains(pol.Comments.ActOnAuthorAssociations, c.Association) {
+			return c.Author
+		}
+	}
+	return ""
+}
+
+// followUpBody is the body of a follow-up issue opened from a review thread.
+func followUpBody(body string, pr model.PR, t model.Thread, by string) string {
+	src := fmt.Sprintf("#%d", pr.Number)
+	if len(t.Comments) > 0 && t.Comments[0].URL != "" {
+		src = fmt.Sprintf("[a review thread](%s) on #%d", t.Comments[0].URL, pr.Number)
+	}
+	return fmt.Sprintf("%s\n\n---\n<sub>🤖 Opened by [codebot](%s) from %s, as requested by %s.</sub>",
+		strings.TrimSpace(body), config.ProjectURL, src, by)
+}
+
+func threadReply(status, reply, sha, issueRef string, repo config.Repo, taskID int64) string {
 	var head string
 	switch status {
+	case "deferred":
+		head = fmt.Sprintf("📝 Moved to follow-up issue %s.", issueRef)
 	case "fixed":
 		if sha != "" {
 			head = fmt.Sprintf("✅ Fixed in %s.", sha)
@@ -198,9 +257,9 @@ func threadReply(status, reply, sha string, repo config.Repo, taskID int64) stri
 		head = "🙅 Not changed."
 	default:
 		head = "🙋 Needs a maintainer's decision."
-		reply = strings.TrimSpace(reply) + fmt.Sprintf("\n\n**To answer:** reply in this thread with your decision, then remove "+
-			"the `%s` label. Codebot will then make the code change you choose in this PR. To leave the code as is, "+
-			"resolve this thread and remove the label. (Codebot can't open issues or new PRs.)", repo.Policy.Labels.Stuck)
+		reply = strings.TrimSpace(reply) + "\n\n**To answer:** reply in this thread. Codebot picks up replies from " +
+			"maintainers automatically: it will make the code change you choose in this PR, or, if you ask, open a " +
+			"follow-up issue for it and resolve this thread. To leave the code as is, just resolve the thread."
 	}
 	return fmt.Sprintf("%s\n\n%s\n\n<sub>🤖 codebot task %d</sub>", head, strings.TrimSpace(reply), taskID)
 }

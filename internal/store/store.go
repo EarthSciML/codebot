@@ -38,6 +38,7 @@ const (
 	ThreadFixed      ThreadStatus = "fixed"
 	ThreadDeclined   ThreadStatus = "declined"
 	ThreadNeedsHuman ThreadStatus = "needs_human"
+	ThreadDeferred   ThreadStatus = "deferred" // moved to a follow-up issue at a maintainer's request
 )
 
 // ThreadRecord is codebot's note about one review thread.

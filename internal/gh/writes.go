@@ -116,3 +116,17 @@ func (c *Client) UserID(ctx context.Context, login string) (int64, error) {
 	err := c.REST(ctx, http.MethodGet, "/users/"+url.PathEscape(login), nil, &out)
 	return out.ID, err
 }
+
+// Issue is a created issue.
+type Issue struct {
+	Number  int    `json:"number"`
+	HTMLURL string `json:"html_url"`
+}
+
+// CreateIssue opens an issue.
+func (c *Client) CreateIssue(ctx context.Context, owner, name, title, body string) (Issue, error) {
+	var is Issue
+	err := c.REST(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/issues", owner, name),
+		map[string]string{"title": title, "body": body}, &is)
+	return is, err
+}

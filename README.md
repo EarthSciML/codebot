@@ -60,3 +60,8 @@ Logs go to `<data_dir>/logs/codebot.log`; each task's prompt, codex transcript a
 | `bot stuck` | Codebot gave up (see its comment); push a commit or remove the label to retry |
 
 Add `bot skip` to a PR to make codebot ignore it.
+
+When codebot needs a maintainer's decision it asks in the review thread and marks the PR stuck.
+Reply in the thread (with write access) and codebot picks the answer up by itself: it makes the
+change you choose, or opens a follow-up issue if you ask for one. Resolving the thread accepts the
+code as is. Replies from people without write access are ignored.

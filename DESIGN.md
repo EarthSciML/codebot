@@ -152,6 +152,13 @@ All tasks run `codex exec` non-interactively in a worktree checked out at the PR
   `needs_human` when the smallest fix is substantial, and self-review the diff for regressions.
   The reviewer is told to calibrate severity to realistic use. (Motivation: on the first 12 PRs,
   later-round findings were mostly regressions in codebot's own fixes.)
+* Maintainer answers: when a thread codebot declined or flagged `needs_human` gets a reply
+  from someone in `comments.act_on_author_associations`, or is resolved, codebot unsticks the PR
+  (removing the label itself) and runs fix-review with the reply in context. Replies from anyone
+  else never reopen a thread. If the reply asks to defer to an issue, codex returns status
+  `deferred` with an issue title and body; codebot (not codex, which has no credentials) opens
+  the issue, links it in the thread and resolves the thread. Codebot checks that a maintainer
+  took part in the thread before opening an issue.
 * Removing `bot stuck` (like a human push) resets the round/CI/conflict budgets, forgets
   thread decisions, and makes earlier task failures stop counting toward `max_task_failures`.
 * `max_task_failures` (default 2) consecutive errors of the same task kind at the same head.
