@@ -198,6 +198,9 @@ func threadReply(status, reply, sha string, repo config.Repo, taskID int64) stri
 		head = "🙅 Not changed."
 	default:
 		head = "🙋 Needs a maintainer's decision."
+		reply = strings.TrimSpace(reply) + fmt.Sprintf("\n\n**To answer:** reply in this thread with your decision, then remove "+
+			"the `%s` label. Codebot will then make the code change you choose in this PR. To leave the code as is, "+
+			"resolve this thread and remove the label. (Codebot can't open issues or new PRs.)", repo.Policy.Labels.Stuck)
 	}
 	return fmt.Sprintf("%s\n\n%s\n\n<sub>🤖 codebot task %d</sub>", head, strings.TrimSpace(reply), taskID)
 }

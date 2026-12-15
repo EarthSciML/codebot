@@ -40,6 +40,14 @@ Rules:
 
 - `resolved`: true if every conflict is resolved and you believe the result is correct; false if the
   conflict needs a human decision (then explain in `summary`).
+- When `resolved` is false, codebot posts your `summary` as a request for a maintainer's decision, so it
+  may be longer than usual. Make it self-contained, so a maintainer reading it cold (without the code open, the review, or your
+  investigation) can decide from that message alone and reply with just a choice. Include: what the
+  problem is and where (file and function), a concrete example of when it happens, and how likely
+  that is in real use; the options (including "leave it as is"), each with its cost, risk, and rough
+  size of change; your recommendation and why; and what codebot will do for each answer. Keep it
+  scannable: short paragraphs or bullets.
 - `files`: one entry per conflicted file with `path` and `resolution` (one or two sentences).
 - `tests`: what you ran and the result, one line each.
-- `summary`: 1–3 sentences. Mention any file you changed that was not in the conflict list, and why.
+- `summary`: 1–3 sentences (longer when `resolved` is false, as above). Mention any file you changed that
+  was not in the conflict list, and why.

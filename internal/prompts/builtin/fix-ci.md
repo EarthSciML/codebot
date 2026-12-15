@@ -52,7 +52,15 @@ Rules:
 - `status`: `fixed` (you changed code to fix the failures), `infrastructure` (not caused by the PR, e.g.
   flaky or runner problems: a re-run may pass), or `needs_human` (needs a maintainer's decision, or you
   could not find a fix).
+- For `needs_human`, codebot posts your `summary` as a request for a maintainer's decision, so it may be
+  longer than usual. Make it self-contained, so a maintainer reading it cold (without the code open, the review, or your
+  investigation) can decide from that message alone and reply with just a choice. Include: what the
+  problem is and where (file and function), a concrete example of when it happens, and how likely
+  that is in real use; the options (including "leave it as is"), each with its cost, risk, and rough
+  size of change; your recommendation and why; and what codebot will do for each answer. Keep it
+  scannable: short paragraphs or bullets.
+  If you simply could not find a fix, say what you tried, what you learned, and where to look next.
 - `commit_message`: a conventional one-line subject (≤ 72 chars), a blank line, then a short body. Empty
   if you changed nothing.
 - `tests`: what you ran and the result, one line each.
-- `summary`: 1–3 sentences explaining the cause and what you did.
+- `summary`: 1–3 sentences explaining the cause and what you did (longer for `needs_human`, as above).

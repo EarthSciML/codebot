@@ -75,6 +75,13 @@ Rules:
 - `threads`: one entry per thread above, with `thread_id`, `status` (`fixed`, `declined`, or
   `needs_human`), and `reply`: a short markdown reply for the thread saying what you changed (file and
   function) or why you did not.
+- For `needs_human`, the `reply` is a request for a maintainer's decision. Make it self-contained, so
+  a maintainer reading it cold (without the code open, the review, or your
+  investigation) can decide from that message alone and reply with just a choice. Include: what the
+  problem is and where (file and function), a concrete example of when it happens, and how likely
+  that is in real use; the options (including "leave it as is"), each with its cost, risk, and rough
+  size of change; your recommendation and why; and what codebot will do for each answer. Keep it
+  scannable: short paragraphs or bullets.
 - `commit_message`: a conventional one-line subject (≤ 72 chars), a blank line, then a short body listing
   the fixes. Leave it empty if you changed nothing.
 - `tests`: what you ran and the result, one line each.
