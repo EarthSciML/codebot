@@ -14,7 +14,8 @@ func TestSlowWorkflows(t *testing.T) {
 	since, until := t0, t0.Add(24*time.Hour)
 	job := func(id int64, name string, start time.Time, d time.Duration, concl string) gh.Job {
 		end := start.Add(d)
-		return gh.Job{ID: id, Name: name, StartedAt: &start, CompletedAt: &end, Conclusion: concl}
+		return gh.Job{ID: id, Name: name, StartedAt: &start, CompletedAt: &end, Conclusion: concl,
+			RunnerName: "r", Steps: []gh.Step{{Name: "s"}}}
 	}
 	runs := []gh.WorkflowRun{
 		{ID: 1, Name: "CI", Path: ".github/workflows/CI.yml", HeadBranch: "main"},
@@ -29,6 +30,8 @@ func TestSlowWorkflows(t *testing.T) {
 			job(12, "test old", t0.Add(-3*time.Hour), 50*time.Minute, "success"), // completed before the window
 			job(13, "skipped", t0.Add(time.Hour), 0, "skipped"),
 			job(14, "test 1.12", t0.Add(2*time.Hour), 70*time.Minute, "failure"),
+			{ID: 15, Name: "never ran", Conclusion: "cancelled", // cancelled in the queue
+				StartedAt: ptr(t0.Add(time.Hour)), CompletedAt: ptr(t0.Add(3 * time.Hour))},
 		},
 		2: {job(20, "docs", t0.Add(time.Hour), 25*time.Minute, "success")},
 		3: {job(30, "bench", t0.Add(time.Hour), 3*time.Hour, "success")},
@@ -56,3 +59,5 @@ func TestSlowWorkflows(t *testing.T) {
 		t.Errorf("prefix %q", p)
 	}
 }
+
+func ptr[T any](v T) *T { return &v }

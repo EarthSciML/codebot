@@ -54,7 +54,7 @@ func slowWorkflows(runs []gh.WorkflowRun, jobs map[int64][]gh.Job, since, until 
 		}
 		for _, j := range jobs[r.ID] {
 			if j.CompletedAt == nil || j.CompletedAt.Before(since) || !j.CompletedAt.Before(until) ||
-				j.Conclusion == "skipped" || j.Duration() <= 0 {
+				j.Conclusion == "skipped" || !j.Ran() || j.Duration() <= 0 {
 				continue
 			}
 			sw := byPath[r.Path]

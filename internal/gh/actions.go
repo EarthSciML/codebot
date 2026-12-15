@@ -61,12 +61,18 @@ type Job struct {
 	Status      string     `json:"status"`
 	Conclusion  string     `json:"conclusion"`
 	HTMLURL     string     `json:"html_url"`
+	RunnerName  string     `json:"runner_name"`
 	StartedAt   *time.Time `json:"started_at"`
 	CompletedAt *time.Time `json:"completed_at"`
 	Steps       []Step     `json:"steps"`
 }
 
-// Duration is how long the job ran (queue time excluded); 0 if unknown.
+// Ran reports whether the job got a runner. A job cancelled while still
+// queued has no runner or steps, and GitHub sets its started_at to its
+// created_at, so its Duration is queue time.
+func (j Job) Ran() bool { return j.RunnerName != "" && len(j.Steps) > 0 }
+
+// Duration is how long the job ran (queue time excluded, if Ran); 0 if unknown.
 func (j Job) Duration() time.Duration {
 	return span(j.StartedAt, j.CompletedAt)
 }
