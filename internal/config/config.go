@@ -1,0 +1,551 @@
+// Package config loads codebot.yaml.
+//
+// The file has daemon-wide settings, a `defaults:` policy block, and a list of
+// repos whose optional `overrides:` deep-merge over the defaults. The
+// effective policy for a repo is built in three layers:
+//
+//	built-in defaults  <-  file `defaults:`  <-  repo `overrides:`
+//
+// Maps merge key by key; scalars and lists replace. The merged result is
+// decoded strictly, so unknown keys anywhere are an error.
+package config
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Duration is a time.Duration written as a Go duration string ("90s", "45m").
+type Duration time.Duration
+
+func (d Duration) D() time.Duration { return time.Duration(d) }
+
+func (d Duration) MarshalYAML() (any, error) { return time.Duration(d).String(), nil }
+
+func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
+	var s string
+	if err := n.Decode(&s); err != nil {
+		return fmt.Errorf("line %d: duration must be a string like \"90s\"", n.Line)
+	}
+	v, err := time.ParseDuration(s)
+	if err != nil {
+		return fmt.Errorf("line %d: %v", n.Line, err)
+	}
+	*d = Duration(v)
+	return nil
+}
+
+// Config is the whole file after merging.
+type Config struct {
+	Path               string
+	DataDir            string
+	GitHubUser         string
+	PollInterval       Duration
+	MaxConcurrentTasks int
+	ShutdownGrace      Duration
+	LogLevel           string
+	Defaults           Policy // file defaults merged over built-ins
+	Repos              []Repo
+}
+
+// Repo is one monitored repository with its effective policy.
+type Repo struct {
+	Owner, Name string
+	Policy      Policy
+}
+
+func (r Repo) FullName() string { return r.Owner + "/" + r.Name }
+
+// Repo looks a repo up by owner/name (case-insensitive).
+func (c *Config) Repo(fullName string) (Repo, bool) {
+	for _, r := range c.Repos {
+		if strings.EqualFold(r.FullName(), fullName) {
+			return r, true
+		}
+	}
+	return Repo{}, false
+}
+
+// Policy is everything that may differ per repo.
+type Policy struct {
+	Scope      Scope     `yaml:"scope"`
+	Comments   Comments  `yaml:"comments"`
+	Review     Review    `yaml:"review"`
+	CI         CI        `yaml:"ci"`
+	Conflicts  Conflicts `yaml:"conflicts"`
+	Limits     Limits    `yaml:"limits"`
+	Codex      Codex     `yaml:"codex"`
+	PromptsDir string    `yaml:"prompts_dir"`
+	Labels     Labels    `yaml:"labels"`
+	Commit     Commit    `yaml:"commit"`
+}
+
+type Scope struct {
+	ProcessDrafts      bool     `yaml:"process_drafts"`
+	ForkOwnerAllowlist []string `yaml:"fork_owner_allowlist"`
+	BaseBranches       []string `yaml:"base_branches"`
+	SkipLabels         []string `yaml:"skip_labels"`
+	IgnoreAuthors      []string `yaml:"ignore_authors"`
+}
+
+type Comments struct {
+	ActOnAuthorAssociations []string `yaml:"act_on_author_associations"`
+	ActOnBotFindings        bool     `yaml:"act_on_bot_findings"`
+	ResolveFixedThreads     bool     `yaml:"resolve_fixed_threads"`
+	ReplyToThreads          bool     `yaml:"reply_to_threads"`
+}
+
+type Review struct {
+	Mode                  string   `yaml:"mode"` // incremental | full
+	BlockingSeverities    []string `yaml:"blocking_severities"`
+	PostEventWithFindings string   `yaml:"post_event_with_findings"` // REQUEST_CHANGES | COMMENT
+	MaxInlineComments     int      `yaml:"max_inline_comments"`
+}
+
+type CI struct {
+	FixFailures    bool     `yaml:"fix_failures"`
+	IgnoreChecks   []string `yaml:"ignore_checks"`   // regexes
+	RequiredChecks []string `yaml:"required_checks"` // regexes; empty = all reported
+	LogTailLines   int      `yaml:"log_tail_lines"`
+}
+
+type Conflicts struct {
+	Proactive bool   `yaml:"proactive"`
+	Strategy  string `yaml:"strategy"` // merge
+}
+
+type Limits struct {
+	MaxRounds                  int      `yaml:"max_rounds"`
+	MaxCIAttempts              int      `yaml:"max_ci_attempts"`
+	MaxConflictAttempts        int      `yaml:"max_conflict_attempts"`
+	StuckOnRepeatedCISignature bool     `yaml:"stuck_on_repeated_ci_signature"`
+	TaskTimeout                Duration `yaml:"task_timeout"`
+}
+
+// CodexSettings are the knobs that can be set globally or per task.
+type CodexSettings struct {
+	Model           string   `yaml:"model,omitempty"`
+	ReasoningEffort string   `yaml:"reasoning_effort,omitempty"`
+	Sandbox         string   `yaml:"sandbox,omitempty"`
+	Network         *bool    `yaml:"network,omitempty"`
+	ExtraArgs       []string `yaml:"extra_args,omitempty"`
+}
+
+type Codex struct {
+	Binary          string                   `yaml:"binary"`
+	Model           string                   `yaml:"model"`
+	ReasoningEffort string                   `yaml:"reasoning_effort"`
+	ExtraArgs       []string                 `yaml:"extra_args"`
+	Tasks           map[string]CodexSettings `yaml:"tasks"`
+}
+
+// Task kinds understood by codebot.
+const (
+	TaskReview           = "review"
+	TaskFixReview        = "fix-review"
+	TaskFixCI            = "fix-ci"
+	TaskResolveConflicts = "resolve-conflicts"
+)
+
+var TaskKinds = []string{TaskReview, TaskFixReview, TaskFixCI, TaskResolveConflicts}
+
+// ForTask returns the effective codex settings for a task kind.
+func (c Codex) ForTask(kind string) CodexSettings {
+	out := CodexSettings{Model: c.Model, ReasoningEffort: c.ReasoningEffort, ExtraArgs: c.ExtraArgs}
+	t := c.Tasks[kind]
+	if t.Model != "" {
+		out.Model = t.Model
+	}
+	if t.ReasoningEffort != "" {
+		out.ReasoningEffort = t.ReasoningEffort
+	}
+	out.Sandbox = t.Sandbox
+	out.Network = t.Network
+	if t.ExtraArgs != nil {
+		out.ExtraArgs = t.ExtraArgs
+	}
+	return out
+}
+
+type Labels struct {
+	Reviewing     string `yaml:"reviewing"`
+	Fixing        string `yaml:"fixing"`
+	Approved      string `yaml:"approved"`
+	Stuck         string `yaml:"stuck"`
+	CreateMissing bool   `yaml:"create_missing"`
+}
+
+type Commit struct {
+	AuthorName  string `yaml:"author_name"`
+	AuthorEmail string `yaml:"author_email"`
+	Trailer     string `yaml:"trailer"`
+}
+
+func boolp(b bool) *bool { return &b }
+
+// BuiltinPolicy is the policy used for anything the file leaves out.
+func BuiltinPolicy() Policy {
+	return Policy{
+		Scope: Scope{
+			ProcessDrafts:      true,
+			ForkOwnerAllowlist: []string{},
+			BaseBranches:       []string{},
+			SkipLabels:         []string{"bot skip"},
+			IgnoreAuthors:      []string{},
+		},
+		Comments: Comments{
+			ActOnAuthorAssociations: []string{"OWNER", "MEMBER", "COLLABORATOR"},
+			ActOnBotFindings:        true,
+			ResolveFixedThreads:     true,
+			ReplyToThreads:          true,
+		},
+		Review: Review{
+			Mode:                  "incremental",
+			BlockingSeverities:    []string{"blocking", "important", "nit"},
+			PostEventWithFindings: "REQUEST_CHANGES",
+			MaxInlineComments:     50,
+		},
+		CI: CI{
+			FixFailures:    true,
+			IgnoreChecks:   []string{},
+			RequiredChecks: []string{},
+			LogTailLines:   400,
+		},
+		Conflicts: Conflicts{Proactive: true, Strategy: "merge"},
+		Limits: Limits{
+			MaxRounds:                  3,
+			MaxCIAttempts:              3,
+			MaxConflictAttempts:        2,
+			StuckOnRepeatedCISignature: true,
+			TaskTimeout:                Duration(45 * time.Minute),
+		},
+		Codex: Codex{
+			Binary:          "codex",
+			Model:           "gpt-6.2-sol",
+			ReasoningEffort: "xhigh",
+			ExtraArgs:       []string{},
+			Tasks: map[string]CodexSettings{
+				TaskReview:           {Sandbox: "read-only"},
+				TaskFixReview:        {Sandbox: "workspace-write", Network: boolp(true)},
+				TaskFixCI:            {Sandbox: "workspace-write", Network: boolp(true)},
+				TaskResolveConflicts: {Sandbox: "workspace-write", Network: boolp(true)},
+			},
+		},
+		Labels: Labels{
+			Reviewing:     "bot reviewing",
+			Fixing:        "bot fixing",
+			Approved:      "bot approved",
+			Stuck:         "bot stuck",
+			CreateMissing: true,
+		},
+		Commit: Commit{AuthorName: "", AuthorEmail: "", Trailer: "Codebot-Task"},
+	}
+}
+
+// fileConfig is the on-disk shape; policy blocks stay raw until merged.
+type fileConfig struct {
+	DataDir            string    `yaml:"data_dir"`
+	GitHubUser         string    `yaml:"github_user"`
+	PollInterval       *Duration `yaml:"poll_interval"`
+	MaxConcurrentTasks *int      `yaml:"max_concurrent_tasks"`
+	ShutdownGrace      *Duration `yaml:"shutdown_grace"`
+	LogLevel           string    `yaml:"log_level"`
+	Defaults           yaml.Node `yaml:"defaults"`
+	Repos              []struct {
+		Name      string    `yaml:"name"`
+		Overrides yaml.Node `yaml:"overrides"`
+	} `yaml:"repos"`
+}
+
+// Load reads and validates a config file.
+func Load(path string) (*Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := Parse(b)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	cfg.Path = path
+	return cfg, nil
+}
+
+// Parse parses config bytes.
+func Parse(b []byte) (*Config, error) {
+	var fc fileConfig
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	if err := dec.Decode(&fc); err != nil {
+		return nil, err
+	}
+
+	cfg := &Config{
+		DataDir:            fc.DataDir,
+		GitHubUser:         fc.GitHubUser,
+		PollInterval:       Duration(90 * time.Second),
+		MaxConcurrentTasks: 4,
+		ShutdownGrace:      Duration(60 * time.Second),
+		LogLevel:           fc.LogLevel,
+	}
+	if fc.PollInterval != nil {
+		cfg.PollInterval = *fc.PollInterval
+	}
+	if fc.MaxConcurrentTasks != nil {
+		cfg.MaxConcurrentTasks = *fc.MaxConcurrentTasks
+	}
+	if fc.ShutdownGrace != nil {
+		cfg.ShutdownGrace = *fc.ShutdownGrace
+	}
+	if cfg.LogLevel == "" {
+		cfg.LogLevel = "info"
+	}
+
+	base, err := toMap(BuiltinPolicy())
+	if err != nil {
+		return nil, err
+	}
+	fileDefaults, err := nodeMap(&fc.Defaults, "defaults")
+	if err != nil {
+		return nil, err
+	}
+	defMap := merge(base, fileDefaults)
+	if cfg.Defaults, err = fromMap(defMap, "defaults"); err != nil {
+		return nil, err
+	}
+
+	seen := map[string]bool{}
+	for i, r := range fc.Repos {
+		owner, name, ok := strings.Cut(r.Name, "/")
+		if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
+			return nil, fmt.Errorf("repos[%d]: name %q must be owner/repo", i, r.Name)
+		}
+		key := strings.ToLower(r.Name)
+		if seen[key] {
+			return nil, fmt.Errorf("repos[%d]: duplicate repo %s", i, r.Name)
+		}
+		seen[key] = true
+		ov, err := nodeMap(&r.Overrides, r.Name+".overrides")
+		if err != nil {
+			return nil, err
+		}
+		pol, err := fromMap(merge(defMap, ov), r.Name+".overrides")
+		if err != nil {
+			return nil, err
+		}
+		cfg.Repos = append(cfg.Repos, Repo{Owner: owner, Name: name, Policy: pol})
+	}
+
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func toMap(p Policy) (map[string]any, error) {
+	b, err := yaml.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	return m, yaml.Unmarshal(b, &m)
+}
+
+func nodeMap(n *yaml.Node, where string) (map[string]any, error) {
+	if n.Kind == 0 {
+		return map[string]any{}, nil
+	}
+	var m map[string]any
+	if err := n.Decode(&m); err != nil {
+		return nil, fmt.Errorf("%s: %w", where, err)
+	}
+	if m == nil {
+		m = map[string]any{}
+	}
+	return m, nil
+}
+
+func fromMap(m map[string]any, where string) (Policy, error) {
+	b, err := yaml.Marshal(m)
+	if err != nil {
+		return Policy{}, err
+	}
+	var p Policy
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	if err := dec.Decode(&p); err != nil {
+		return Policy{}, fmt.Errorf("%s: %w", where, err)
+	}
+	return p, nil
+}
+
+// merge returns a deep copy of base with over applied: maps merge, everything
+// else replaces.
+func merge(base, over map[string]any) map[string]any {
+	out := make(map[string]any, len(base))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range over {
+		bm, bok := out[k].(map[string]any)
+		om, ook := v.(map[string]any)
+		if bok && ook {
+			out[k] = merge(bm, om)
+		} else {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+var (
+	validSeverities   = []string{"blocking", "important", "nit"}
+	validAssociations = []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "MANNEQUIN", "NONE"}
+	validSandboxes    = []string{"read-only", "workspace-write", "danger-full-access"}
+	validEfforts      = []string{"low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
+)
+
+func (c *Config) validate() error {
+	var errs []string
+	add := func(f string, a ...any) { errs = append(errs, fmt.Sprintf(f, a...)) }
+
+	if c.DataDir == "" {
+		add("data_dir is required")
+	} else if strings.HasPrefix(c.DataDir, "/tmp") {
+		add("data_dir must not be under /tmp (RAM-backed on this cluster)")
+	}
+	if c.GitHubUser == "" {
+		add("github_user is required")
+	}
+	if c.PollInterval.D() < 15*time.Second {
+		add("poll_interval must be at least 15s")
+	}
+	if c.MaxConcurrentTasks < 1 {
+		add("max_concurrent_tasks must be >= 1")
+	}
+	if !slices.Contains([]string{"debug", "info", "warn", "error"}, c.LogLevel) {
+		add("log_level must be debug, info, warn or error")
+	}
+	if len(c.Repos) == 0 {
+		add("at least one repo is required")
+	}
+	errs = append(errs, validatePolicy("defaults", c.Defaults)...)
+	for _, r := range c.Repos {
+		errs = append(errs, validatePolicy(r.FullName(), r.Policy)...)
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("invalid config:\n  %s", strings.Join(dedupe(errs), "\n  "))
+	}
+	return nil
+}
+
+func validatePolicy(where string, p Policy) []string {
+	var errs []string
+	add := func(f string, a ...any) { errs = append(errs, where+": "+fmt.Sprintf(f, a...)) }
+
+	for _, a := range p.Comments.ActOnAuthorAssociations {
+		if !slices.Contains(validAssociations, a) {
+			add("comments.act_on_author_associations: unknown association %q", a)
+		}
+	}
+	if !slices.Contains([]string{"incremental", "full"}, p.Review.Mode) {
+		add("review.mode must be incremental or full")
+	}
+	for _, s := range p.Review.BlockingSeverities {
+		if !slices.Contains(validSeverities, s) {
+			add("review.blocking_severities: unknown severity %q (want %v)", s, validSeverities)
+		}
+	}
+	if !slices.Contains([]string{"REQUEST_CHANGES", "COMMENT"}, p.Review.PostEventWithFindings) {
+		add("review.post_event_with_findings must be REQUEST_CHANGES or COMMENT")
+	}
+	if p.Review.MaxInlineComments < 0 {
+		add("review.max_inline_comments must be >= 0")
+	}
+	for _, list := range [][]string{p.CI.IgnoreChecks, p.CI.RequiredChecks} {
+		for _, re := range list {
+			if _, err := regexp.Compile(re); err != nil {
+				add("ci: bad check regex %q: %v", re, err)
+			}
+		}
+	}
+	if p.CI.LogTailLines < 1 {
+		add("ci.log_tail_lines must be >= 1")
+	}
+	if p.Conflicts.Strategy != "merge" {
+		add("conflicts.strategy must be merge (rebase/force-push is not supported)")
+	}
+	if p.Limits.MaxRounds < 1 || p.Limits.MaxCIAttempts < 0 || p.Limits.MaxConflictAttempts < 0 {
+		add("limits: max_rounds must be >= 1, other caps >= 0")
+	}
+	if p.Limits.TaskTimeout.D() < time.Minute {
+		add("limits.task_timeout must be at least 1m")
+	}
+	if p.Codex.Binary == "" || p.Codex.Model == "" {
+		add("codex.binary and codex.model are required")
+	}
+	for kind := range p.Codex.Tasks {
+		if !slices.Contains(TaskKinds, kind) {
+			add("codex.tasks: unknown task %q (want %v)", kind, TaskKinds)
+		}
+		if sb := p.Codex.ForTask(kind).Sandbox; !slices.Contains(validSandboxes, sb) {
+			add("codex.tasks.%s.sandbox must be one of %v", kind, validSandboxes)
+		}
+	}
+	for _, kind := range TaskKinds {
+		if _, ok := p.Codex.Tasks[kind]; !ok {
+			add("codex.tasks.%s is missing", kind)
+		}
+		if e := p.Codex.ForTask(kind).ReasoningEffort; e != "" && !slices.Contains(validEfforts, e) {
+			add("codex reasoning_effort %q for %s is not one of %v", e, kind, validEfforts)
+		}
+	}
+	l := p.Labels
+	names := []string{l.Reviewing, l.Fixing, l.Approved, l.Stuck}
+	for _, n := range names {
+		if strings.TrimSpace(n) == "" {
+			add("labels: reviewing, fixing, approved and stuck must all be set")
+			break
+		}
+	}
+	if len(dedupe(lower(names))) != len(names) {
+		add("labels: reviewing, fixing, approved and stuck must be distinct")
+	}
+	if p.Commit.Trailer == "" || strings.ContainsAny(p.Commit.Trailer, ": \n") {
+		add("commit.trailer must be a non-empty token without spaces or colons")
+	}
+	return errs
+}
+
+func lower(ss []string) []string {
+	out := make([]string, len(ss))
+	for i, s := range ss {
+		out[i] = strings.ToLower(s)
+	}
+	return out
+}
+
+func dedupe(ss []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range ss {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// Effective renders a policy back to YAML, for `codebot config show`.
+func Effective(p Policy) (string, error) {
+	b, err := yaml.Marshal(p)
+	return string(b), err
+}

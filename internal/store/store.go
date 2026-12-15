@@ -1,0 +1,266 @@
+// Package store persists per-PR bookkeeping and task history in SQLite.
+//
+// GitHub is the source of truth for PR content, labels, threads and checks;
+// the store only keeps what GitHub can't tell us: which SHA we last reviewed,
+// loop-guard counters, how we handled each thread, and task history.
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// PRState is codebot's memory about one PR.
+type PRState struct {
+	Repo             string
+	Number           int
+	LastSeenHead     string // head SHA at the previous reconcile
+	LastReviewedSHA  string // head SHA the last review covered
+	ApprovedSHA      string // head SHA the approved label was applied for
+	Rounds           int    // fix-review tasks run since the last human push
+	CIAttempts       int    // fix-ci tasks run since the last human push
+	ConflictAttempts int    // resolve-conflicts tasks since the last human push
+	LastCISignature  string // signature of the last CI failure we tried to fix
+	StuckReason      string // non-empty while the PR is stuck
+	StuckHead        string // head SHA when it became stuck
+	UpdatedAt        time.Time
+}
+
+// ThreadStatus is how codebot last handled a review thread.
+type ThreadStatus string
+
+const (
+	ThreadFixed      ThreadStatus = "fixed"
+	ThreadDeclined   ThreadStatus = "declined"
+	ThreadNeedsHuman ThreadStatus = "needs_human"
+)
+
+// ThreadRecord is codebot's note about one review thread.
+type ThreadRecord struct {
+	ThreadID string
+	Status   ThreadStatus
+	Note     string
+	HeadSHA  string // PR head when this was recorded
+}
+
+// TaskStatus is the lifecycle state of a task.
+type TaskStatus string
+
+const (
+	TaskRunning   TaskStatus = "running"
+	TaskSucceeded TaskStatus = "succeeded"
+	TaskFailed    TaskStatus = "failed"
+	TaskAborted   TaskStatus = "aborted"
+)
+
+// Task is one codex run against a PR.
+type Task struct {
+	ID         int64
+	Repo       string
+	Number     int
+	Kind       string
+	Status     TaskStatus
+	HeadSHA    string
+	StartedAt  time.Time
+	FinishedAt time.Time
+	Result     string // JSON or error text
+}
+
+// Store wraps the SQLite database.
+type Store struct{ db *sql.DB }
+
+const schema = `
+CREATE TABLE IF NOT EXISTS prs (
+  repo TEXT NOT NULL, number INTEGER NOT NULL,
+  last_seen_head TEXT NOT NULL DEFAULT '',
+  last_reviewed_sha TEXT NOT NULL DEFAULT '',
+  approved_sha TEXT NOT NULL DEFAULT '',
+  rounds INTEGER NOT NULL DEFAULT 0,
+  ci_attempts INTEGER NOT NULL DEFAULT 0,
+  conflict_attempts INTEGER NOT NULL DEFAULT 0,
+  last_ci_signature TEXT NOT NULL DEFAULT '',
+  stuck_reason TEXT NOT NULL DEFAULT '',
+  stuck_head TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (repo, number)
+);
+CREATE TABLE IF NOT EXISTS threads (
+  repo TEXT NOT NULL, number INTEGER NOT NULL, thread_id TEXT NOT NULL,
+  status TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', head_sha TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (repo, number, thread_id)
+);
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL, number INTEGER NOT NULL, kind TEXT NOT NULL,
+  status TEXT NOT NULL, head_sha TEXT NOT NULL,
+  started_at INTEGER NOT NULL, finished_at INTEGER NOT NULL DEFAULT 0,
+  result TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS tasks_pr ON tasks (repo, number, id);
+`
+
+// Open opens (creating if needed) the database at path.
+func Open(path string) (*Store, error) {
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1) // serialize writers; load is tiny
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("init schema: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+// OpenReadOnly opens an existing database without creating or migrating it.
+// It returns (nil, nil) if the file does not exist.
+func OpenReadOnly(path string) (*Store, error) {
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		return nil, err
+	}
+	if err := db.Ping(); err != nil {
+		db.Close()
+		if strings.Contains(err.Error(), "unable to open") {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+// PR returns the stored state for a PR, or a zero state (with Repo/Number set).
+func (s *Store) PR(repo string, number int) (PRState, error) {
+	st := PRState{Repo: repo, Number: number}
+	if s == nil {
+		return st, nil
+	}
+	var upd int64
+	err := s.db.QueryRow(`SELECT last_seen_head, last_reviewed_sha, approved_sha, rounds, ci_attempts,
+		conflict_attempts, last_ci_signature, stuck_reason, stuck_head, updated_at
+		FROM prs WHERE repo=? AND number=?`, repo, number).Scan(
+		&st.LastSeenHead, &st.LastReviewedSHA, &st.ApprovedSHA, &st.Rounds, &st.CIAttempts,
+		&st.ConflictAttempts, &st.LastCISignature, &st.StuckReason, &st.StuckHead, &upd)
+	if errors.Is(err, sql.ErrNoRows) {
+		return st, nil
+	}
+	if upd != 0 {
+		st.UpdatedAt = time.Unix(upd, 0)
+	}
+	return st, err
+}
+
+// SavePR upserts a PR's state.
+func (s *Store) SavePR(st PRState) error {
+	_, err := s.db.Exec(`INSERT INTO prs (repo, number, last_seen_head, last_reviewed_sha, approved_sha,
+		rounds, ci_attempts, conflict_attempts, last_ci_signature, stuck_reason, stuck_head, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT (repo, number) DO UPDATE SET
+		last_seen_head=excluded.last_seen_head, last_reviewed_sha=excluded.last_reviewed_sha,
+		approved_sha=excluded.approved_sha, rounds=excluded.rounds, ci_attempts=excluded.ci_attempts,
+		conflict_attempts=excluded.conflict_attempts, last_ci_signature=excluded.last_ci_signature,
+		stuck_reason=excluded.stuck_reason, stuck_head=excluded.stuck_head, updated_at=excluded.updated_at`,
+		st.Repo, st.Number, st.LastSeenHead, st.LastReviewedSHA, st.ApprovedSHA, st.Rounds, st.CIAttempts,
+		st.ConflictAttempts, st.LastCISignature, st.StuckReason, st.StuckHead, time.Now().Unix())
+	return err
+}
+
+// Threads returns codebot's thread records for a PR, keyed by thread id.
+func (s *Store) Threads(repo string, number int) (map[string]ThreadRecord, error) {
+	out := map[string]ThreadRecord{}
+	if s == nil {
+		return out, nil
+	}
+	rows, err := s.db.Query(`SELECT thread_id, status, note, head_sha FROM threads WHERE repo=? AND number=?`, repo, number)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r ThreadRecord
+		if err := rows.Scan(&r.ThreadID, &r.Status, &r.Note, &r.HeadSHA); err != nil {
+			return nil, err
+		}
+		out[r.ThreadID] = r
+	}
+	return out, rows.Err()
+}
+
+// SaveThread upserts a thread record.
+func (s *Store) SaveThread(repo string, number int, r ThreadRecord) error {
+	_, err := s.db.Exec(`INSERT INTO threads (repo, number, thread_id, status, note, head_sha, updated_at)
+		VALUES (?,?,?,?,?,?,?) ON CONFLICT (repo, number, thread_id) DO UPDATE SET
+		status=excluded.status, note=excluded.note, head_sha=excluded.head_sha, updated_at=excluded.updated_at`,
+		repo, number, r.ThreadID, r.Status, r.Note, r.HeadSHA, time.Now().Unix())
+	return err
+}
+
+// ClearThreads forgets all thread records for a PR (e.g. when unstuck).
+func (s *Store) ClearThreads(repo string, number int) error {
+	_, err := s.db.Exec(`DELETE FROM threads WHERE repo=? AND number=?`, repo, number)
+	return err
+}
+
+// StartTask records a new running task and returns its id.
+func (s *Store) StartTask(repo string, number int, kind, headSHA string) (int64, error) {
+	res, err := s.db.Exec(`INSERT INTO tasks (repo, number, kind, status, head_sha, started_at) VALUES (?,?,?,?,?,?)`,
+		repo, number, kind, TaskRunning, headSHA, time.Now().Unix())
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// FinishTask sets a task's final status and result.
+func (s *Store) FinishTask(id int64, status TaskStatus, result string) error {
+	_, err := s.db.Exec(`UPDATE tasks SET status=?, result=?, finished_at=? WHERE id=?`,
+		status, result, time.Now().Unix(), id)
+	return err
+}
+
+// AbortRunning marks every running task aborted (used at startup after a crash
+// or walltime kill) and returns how many there were.
+func (s *Store) AbortRunning(reason string) (int64, error) {
+	res, err := s.db.Exec(`UPDATE tasks SET status=?, result=?, finished_at=? WHERE status=?`,
+		TaskAborted, reason, time.Now().Unix(), TaskRunning)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// RecentTasks returns the most recent tasks, newest first.
+func (s *Store) RecentTasks(limit int) ([]Task, error) {
+	if s == nil {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`SELECT id, repo, number, kind, status, head_sha, started_at, finished_at, result
+		FROM tasks ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Task
+	for rows.Next() {
+		var t Task
+		var st, fin int64
+		if err := rows.Scan(&t.ID, &t.Repo, &t.Number, &t.Kind, &t.Status, &t.HeadSHA, &st, &fin, &t.Result); err != nil {
+			return nil, err
+		}
+		t.StartedAt = time.Unix(st, 0)
+		if fin != 0 {
+			t.FinishedAt = time.Unix(fin, 0)
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}

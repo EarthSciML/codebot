@@ -1,0 +1,72 @@
+# codebot configuration. See DESIGN.md.
+# Policy keys under `defaults:` may be overridden per repo under `overrides:`.
+# Maps merge key by key; scalars and lists replace. Unknown keys are errors.
+# `codebot config show owner/repo` prints the effective policy for a repo.
+
+# ---- daemon (global only) ----
+data_dir: /projects/illinois/eng/cee/ctessum/ctessum/codebot-data   # never /tmp
+github_user: ctessum-claude          # token from `gh auth token --user <this>`
+poll_interval: 90s
+max_concurrent_tasks: 4
+shutdown_grace: 60s
+log_level: info
+
+# ---- policy (overridable per repo) ----
+defaults:
+  scope:
+    process_drafts: true
+    fork_owner_allowlist: [ctessum-claude]   # non-fork PRs are always eligible
+    base_branches: []                         # empty = any base branch
+    skip_labels: ["bot skip"]                 # humans can opt a PR out
+    ignore_authors: []
+  comments:
+    act_on_author_associations: [OWNER, MEMBER, COLLABORATOR]
+    act_on_bot_findings: true
+    resolve_fixed_threads: true               # incl. human-authored threads
+    reply_to_threads: true
+  review:
+    mode: incremental                         # incremental | full
+    blocking_severities: [blocking, important, nit]   # every finding blocks approval
+    post_event_with_findings: REQUEST_CHANGES  # or COMMENT
+    max_inline_comments: 50
+  ci:
+    fix_failures: true
+    ignore_checks: []                         # regexes of check names never chased
+    required_checks: []                       # regexes; empty = all reported checks
+    log_tail_lines: 400
+  conflicts:
+    proactive: true
+    strategy: merge                           # merge only; never rebase/force-push
+  limits:
+    max_rounds: 3                             # review -> fix cycles per PR
+    max_ci_attempts: 3
+    max_conflict_attempts: 2
+    stuck_on_repeated_ci_signature: true
+    task_timeout: 45m
+  codex:
+    binary: codex
+    model: gpt-6.2-sol                        # latest sol model
+    reasoning_effort: xhigh                   # codex's "very high"
+    extra_args: []
+    tasks:
+      review:            {sandbox: read-only}
+      fix-review:        {sandbox: workspace-write, network: true}
+      fix-ci:            {sandbox: workspace-write, network: true}
+      resolve-conflicts: {sandbox: workspace-write, network: true}
+  prompts_dir: ""                             # empty = built-in prompts
+  labels:
+    reviewing: "bot reviewing"
+    fixing:    "bot fixing"
+    approved:  "bot approved"
+    stuck:     "bot stuck"
+    create_missing: true
+  commit:
+    author_name: ""                           # empty = github_user
+    author_email: ""                          # empty = github_user's noreply address
+    trailer: Codebot-Task
+
+repos:
+  - name: EarthSciML/EarthSciAST
+  - name: EarthSciML/EarthSciIntegrator
+  - name: EarthSciML/EarthSciASTDiff
+  - name: EarthSciML/EarthSciIO

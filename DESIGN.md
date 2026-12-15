@@ -1,0 +1,268 @@
+# codebot — design
+
+A polling daemon that shepherds GitHub pull requests to a mergeable state using `codex`:
+adversarial review → fix review findings → fix failing CI → fix merge conflicts → label
+`bot approved`. It never merges.
+
+**Principle:** every policy knob below (labels, caps, timeouts, scope rules, models,
+prompts, which comment authors count, whether threads get resolved, …) lives in
+`codebot.yaml` with a global default and an optional per-repo override. Nothing in
+this table is hardcoded; the table lists the *default* values.
+
+## Decisions (defaults)
+
+| Topic | Decision |
+|---|---|
+| Repos | EarthSciML/{EarthSciAST, EarthSciIntegrator, EarthSciASTDiff, EarthSciIO} |
+| Fork allowlist | Forks owned by `ctessum-claude` |
+| Drafts | Processed like any other PR |
+| Model | codex `gpt-6.2-sol` (latest sol), reasoning effort `xhigh`, for all tasks |
+| Thread resolution | Bot resolves every thread it fixed, human-authored included |
+| Trigger | Polling daemon (no public endpoint needed) |
+| Host | This cluster: a Slurm job inside tmux; any node. Manual restart after walltime |
+| Language | Go, single static binary |
+| Identity | `ctessum-claude` (gh-authenticated); needs write access to each repo |
+| PR scope | All non-fork PRs + PRs from an allowlist of forks |
+| Fix scope | The bot's own findings + review comments from humans with write access |
+| Re-review | Incremental (commits since last reviewed SHA), full PR as context; capped rounds |
+| Blocking | **Every** finding must be fixed/resolved before approval |
+| Conflicts | Proactively detected; resolved by merging base in; never force-push; abort on race |
+| Concurrency | Configurable, default 4 codex tasks; at most 1 per PR |
+| Give-up | `bot stuck` label + explanatory PR comment |
+
+## Architecture
+
+```
+                 ┌────────────── codebot (one process) ──────────────┐
+ GitHub API ◄──► │ poller ─► reconciler ─► task queue ─► workers (N) │
+ (REST+GraphQL)  │              ▲                          │        │
+                 │              └──────── SQLite state ◄───┘        │
+                 └───────────────────────────────┬───────────────────┘
+                                                 ▼
+                          per-repo bare mirror + git worktree per task
+                                                 ▼
+                                  codex exec (sandboxed, no GH token)
+```
+
+* **Poller** (every `poll_interval`, default 90 s): for each repo, one GraphQL query fetches
+  open PRs with head SHA, base SHA, `mergeable`, labels, review threads (`isResolved`,
+  author, author association), and the check-suite/status rollup for the head commit.
+  Uses conditional requests / ETags to stay well under rate limits.
+* **Reconciler**: a pure function `(PR snapshot, stored state) → next action`. It is
+  level-triggered, not event-triggered, so a restart or a missed poll is harmless; it just
+  recomputes. Labels are also *derived* from state every loop, so they self-heal.
+* **Workers**: run one task each in a fresh worktree; the daemon, not codex, does every
+  GitHub write and every `git push`.
+
+### Per-PR action priority
+
+Evaluated top to bottom each poll; first match wins. Nothing is scheduled for a PR that
+already has a task running.
+
+1. **Ineligible** (closed, fork not allowlisted, `bot stuck` present, or draft when
+   `process_drafts: false`) → skip.
+2. **Head changed since `bot approved` was added** → remove `bot approved`.
+3. **Merge conflict** (`mergeable == CONFLICTING`) → `resolve-conflicts` task.
+   `mergeable == UNKNOWN` is GitHub still computing; re-check next poll.
+4. **Unreviewed commits** (`head_sha != last_reviewed_sha`) → `review` task
+   (label `bot reviewing` while it runs).
+5. **Unresolved actionable threads** (bot's own, or human with write access) → `fix-review` task.
+6. **Failed checks on head** (completed with failure/timed_out/cancelled) → `fix-ci` task.
+7. **Checks pending** → wait.
+8. **Everything green, all threads resolved, head reviewed** → add `bot approved`.
+
+The order means each fix commit is itself reviewed (step 4) before more fixing, and CI is
+only chased once review is settled (avoids fixing CI on code that's about to change).
+
+### Proactive merge-conflict handling
+
+* Every poll reads `mergeable` for every open eligible PR, not only ones with activity.
+* The poller also tracks each base branch's head SHA; when it moves, all PRs on that base
+  are flagged for a re-check (GitHub recomputes `mergeable` lazily after base changes).
+* `resolve-conflicts` task: the daemon runs `git merge origin/<base>` in the worktree. If it
+  is clean (GitHub was stale), push it. Otherwise codex resolves the conflict markers, builds and runs the
+  affected tests, and the daemon commits the merge. The merge commit then goes through
+  incremental review like any other commit; the review prompt is told it is a merge, so
+  it focuses on the conflict resolution rather than re-reviewing the base branch's changes.
+* Also used when a fix task's push is rejected because base moved and the PR conflicts.
+
+## Tasks
+
+All tasks run `codex exec` non-interactively in a worktree checked out at the PR head, with
+`--output-schema` so results come back as validated JSON. Prompts live in `prompts/*.md`
+(embedded in the binary, overridable per repo; a repo's own `AGENTS.md` is picked up by codex).
+
+| Task | Sandbox | Codex output | Daemon then… |
+|---|---|---|---|
+| `review` | read-only | `findings[]`: path, line, severity, title, body | Posts one PR review (inline comments on diff lines, others in the body); event `REQUEST_CHANGES` if any findings, else `COMMENT`; sets `last_reviewed_sha` |
+| `fix-review` | workspace-write + network | per thread: `fixed` / `declined` (+reason) / `needs_human`, reply text | Commits, pushes, replies to each thread, resolves threads it `fixed` (bot- and human-authored; governed by `resolve_fixed_threads`) |
+| `fix-ci` | workspace-write + network | summary, `fixed` bool, reproduced-locally bool | Commits, pushes |
+| `resolve-conflicts` | workspace-write + network | summary of resolution | Commits merge, pushes |
+
+* **Review prompt:** "Conduct a static, adversarial review…": hunt for correctness bugs,
+  security issues, race conditions, broken edge cases, and missing tests. Codex is told the
+  incremental range `last_reviewed_sha..head` and is given the full PR diff for context.
+* **CI input:** for GitHub Actions, `gh run view --log-failed` (trimmed to the tail of
+  each failing step); for other providers, the check's summary/text + details URL.
+  Written to a file in the worktree that codex reads.
+* **Pushing:** a plain `git push origin HEAD:<branch>` (never `--force`). A non-fast-forward
+  rejection means someone pushed meanwhile → discard work, mark task `aborted`, the next
+  poll recomputes. The daemon also checks the head SHA right before pushing.
+* **Commit metadata:** author `ctessum-claude`; trailer `Codebot-Task: <task-id>` so bot
+  commits are identifiable.
+* **Timeouts:** per-task wall clock (default 45 min); codex is killed on timeout.
+
+## Loop guards → `bot stuck`
+
+* `max_rounds` (default 3) review→fix cycles per PR.
+* `max_ci_attempts` (default 3) per PR; also stuck immediately if the same failing check
+  fails with the same error signature after a fix attempt.
+* `needs_human` from codex, repeated task errors, or a declined finding that is still
+  unresolved after the next round.
+
+On stuck: add `bot stuck`, post a comment listing what is unresolved and why, then stop acting
+on the PR. **Unsticking:** a human removes the label, or pushes a new commit (round
+counters reset).
+
+Because *every* finding blocks approval, a finding codex `declined` stays unresolved and
+counts toward stuck. A human can resolve that thread to overrule the bot.
+
+## Safety
+
+* **Prompt injection:** PR content from forks is attacker-controlled, so only allowlisted
+  forks are processed, and human comments count only from authors with write access
+  (`OWNER`/`MEMBER`/`COLLABORATOR`).
+* **Codex never sees a GitHub token:** `GH_TOKEN`/`GITHUB_TOKEN` are scrubbed from its env and the
+  worktree's remote has no credentials; only the daemon pushes. Codex's network access
+  (needed to install deps / run tests) is the remaining exposure.
+* Never merges, never force-pushes, never touches branches other than the PR head.
+
+## State & restart (Slurm)
+
+* Data dir on project storage (**not `/tmp`**, which is RAM-backed): `state.db`
+  (SQLite via pure-Go `modernc.org/sqlite`), `mirrors/<owner>/<repo>.git`, `worktrees/`, `logs/`
+  (one log + full codex transcript per task).
+* SQLite tables: `prs` (repo, number, head/last_reviewed SHA, round, ci_attempts, stuck reason),
+  `tasks` (id, pr, kind, status, started/finished, head SHA, result JSON).
+* A file lock in the data dir prevents two daemons (e.g. two Slurm jobs) running at once.
+* On SIGTERM (Slurm walltime): stop scheduling, kill codex children, mark running tasks
+  `aborted`, exit. On startup: any `running` task → `aborted`, worktrees pruned. The
+  level-triggered reconciler resumes everything from GitHub state on the first poll.
+
+## Config (`codebot.yaml`)
+
+Structure: top-level daemon settings, a `defaults:` policy block, and `repos:` entries whose
+optional `overrides:` deep-merge over `defaults` (so e.g. one repo can use a different
+model or round cap). Config is validated at startup (unknown keys are an error) and
+re-read on SIGHUP. `codebot config show owner/repo` prints the effective merged policy.
+
+```yaml
+# ---- daemon (global only) ----
+data_dir: /projects/illinois/eng/cee/ctessum/ctessum/codebot-data   # never /tmp
+github_user: ctessum-claude          # token taken from `gh auth token --user <this>`
+poll_interval: 90s
+max_concurrent_tasks: 4
+shutdown_grace: 60s                  # time for codex children to exit on SIGTERM
+log_level: info
+
+# ---- policy (overridable per repo) ----
+defaults:
+  scope:
+    process_drafts: true
+    fork_owner_allowlist: [ctessum-claude]   # non-fork PRs always eligible
+    base_branches: []                         # empty = any base branch
+    skip_labels: ["bot skip"]                 # humans can opt a PR out
+    ignore_authors: []                        # e.g. dependabot[bot]
+  comments:
+    act_on_author_associations: [OWNER, MEMBER, COLLABORATOR]
+    act_on_bot_findings: true
+    resolve_fixed_threads: true               # incl. human-authored threads
+    reply_to_threads: true
+  review:
+    mode: incremental                         # incremental | full
+    blocking_severities: [blocking, important, nit]   # = every finding blocks approval
+    post_event_with_findings: REQUEST_CHANGES  # or COMMENT
+    max_inline_comments: 50
+  ci:
+    fix_failures: true
+    ignore_checks: []                         # check names never chased (regex)
+    required_checks: []                       # empty = all reported checks must pass
+    log_tail_lines: 400
+  conflicts:
+    proactive: true
+    strategy: merge                           # merge only; no rebase/force-push
+  limits:
+    max_rounds: 3                             # review→fix cycles
+    max_ci_attempts: 3
+    stuck_on_repeated_ci_signature: true
+    task_timeout: 45m
+  codex:
+    binary: codex
+    model: gpt-6.2-sol                        # or "latest:sol" → newest *-sol in codex's model list
+    reasoning_effort: xhigh
+    extra_args: []
+    tasks:                                    # per-task overrides of the codex block
+      review:            {sandbox: read-only}
+      fix-review:        {sandbox: workspace-write, network: true}
+      fix-ci:            {sandbox: workspace-write, network: true}
+      resolve-conflicts: {sandbox: workspace-write, network: true}
+  prompts_dir: ""                             # empty = built-in prompts; else override files
+  labels:
+    reviewing: "bot reviewing"
+    fixing:    "bot fixing"
+    approved:  "bot approved"
+    stuck:     "bot stuck"
+    create_missing: true                      # create labels in the repo if absent
+  commit:
+    author_name: ctessum-claude
+    author_email: ""                          # empty = GitHub noreply address of github_user
+    trailer: "Codebot-Task"
+
+repos:
+  - name: EarthSciML/EarthSciAST
+  - name: EarthSciML/EarthSciIntegrator
+  - name: EarthSciML/EarthSciASTDiff
+  - name: EarthSciML/EarthSciIO
+  # - name: owner/other
+  #   overrides:
+  #     limits: {max_rounds: 5}
+```
+
+## CLI & code layout
+
+```
+codebot run    --config codebot.yaml        # daemon
+codebot once   --config … --pr owner/repo#12 # one reconcile pass, for testing
+codebot status                               # table of PRs, states, running tasks
+codebot unstick owner/repo#12
+
+cmd/codebot/          main, CLI
+internal/config/      YAML + defaults
+internal/gh/          GraphQL snapshot query, REST writes (reviews, labels, replies, resolve)
+internal/store/       SQLite
+internal/reconcile/   snapshot+state → action (pure, table-tested)
+internal/worker/      task runners, concurrency semaphore, per-PR lock
+internal/gitws/       mirrors, worktrees, merge, push
+internal/codex/       `codex exec` wrapper, schemas, env scrubbing, timeouts
+prompts/              review.md, fix-review.md, fix-ci.md, resolve-conflicts.md
+```
+
+## Build order
+
+1. ✅ Config, store, GitHub snapshot + `codebot status` (read-only, verifies auth and the query).
+2. ✅ Reconciler with table tests; `once -dry-run` prints the chosen action.
+3. `review` task end-to-end on a sandbox repo.
+4. `fix-review`, then `resolve-conflicts`, then `fix-ci`.
+5. Labels, stuck handling, graceful shutdown, then `run` loop.
+
+## Prerequisites / open items
+
+* PRs from `ctessum-claude`'s own forks are pushable even where the bot lacks write
+  access to the base repo, so conflicts/fixes on those still work; only labels are
+  unavailable there.
+* `ctessum-claude` currently has push access **only to EarthSciAST**. It needs write
+  (or Triage + push) access to EarthSciIntegrator, EarthSciASTDiff and EarthSciIO to label,
+  push fixes, and resolve threads. Until then the daemon runs those repos in review-only
+  mode: it detects missing permissions at startup and logs a warning.
+* `latest:sol` model resolution reads codex's cached model list; pinning `gpt-6.2-sol` is
+  the default so behaviour doesn't change silently when a new model ships.

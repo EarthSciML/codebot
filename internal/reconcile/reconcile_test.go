@@ -1,0 +1,310 @@
+package reconcile
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/ctessum/codebot/internal/config"
+	"github.com/ctessum/codebot/internal/model"
+	"github.com/ctessum/codebot/internal/store"
+)
+
+const bot = "codebot-user"
+
+func policy() config.Policy {
+	p := config.BuiltinPolicy()
+	p.Scope.ForkOwnerAllowlist = []string{bot}
+	return p
+}
+
+// cleanPR is a PR that is reviewed, green, and mergeable.
+func cleanPR() model.PR {
+	return model.PR{
+		Repo: "o/r", Number: 7, Author: "alice", HeadRef: "feat", BaseRef: "main",
+		Head:      model.Commit{OID: "head1111aaaa", Message: "feat: x"},
+		Mergeable: model.MergeableOK,
+		Checks:    []model.Check{{Name: "test", State: model.CheckSuccess}},
+	}
+}
+
+func reviewedState() store.PRState {
+	return store.PRState{Repo: "o/r", Number: 7, LastSeenHead: "head1111aaaa", LastReviewedSHA: "head1111aaaa"}
+}
+
+func input(mut ...func(*Input)) Input {
+	in := Input{PR: cleanPR(), State: reviewedState(), Policy: policy(), BotUser: bot, Perm: model.PermWrite}
+	for _, m := range mut {
+		m(&in)
+	}
+	return in
+}
+
+func botFinding(id, sev string) model.Thread {
+	return model.Thread{ID: id, Comments: []model.Comment{{Author: bot, Association: "NONE",
+		Body: "**bug**\n<!-- codebot:severity=" + sev + " -->"}}}
+}
+
+func humanThread(id, assoc string) model.Thread {
+	return model.Thread{ID: id, Comments: []model.Comment{{Author: "rev", Association: assoc, Body: "please fix"}}}
+}
+
+func TestDecide(t *testing.T) {
+	cases := []struct {
+		name     string
+		in       Input
+		want     Action
+		reason   string // substring
+		addLabel []string
+		rmLabel  []string
+		check    func(*testing.T, Decision)
+	}{
+		{name: "approve clean PR", in: input(), want: ActApprove,
+			addLabel: []string{"bot approved"},
+			check: func(t *testing.T, d Decision) {
+				if d.State.ApprovedSHA != "head1111aaaa" || !d.StateChanged {
+					t.Errorf("approved sha not recorded: %+v", d.State)
+				}
+			}},
+		{name: "already approved", in: input(func(in *Input) {
+			in.State.ApprovedSHA = "head1111aaaa"
+			in.PR.Labels = []string{"Bot Approved"} // case-insensitive
+		}), want: ActDone},
+		{name: "new human commit removes approval and triggers review", in: input(func(in *Input) {
+			in.State.ApprovedSHA = "head1111aaaa"
+			in.State.Rounds, in.State.CIAttempts = 3, 2
+			in.PR.Labels = []string{"bot approved"}
+			in.PR.Head = model.Commit{OID: "head2222bbbb", Message: "more"}
+		}), want: ActReview, reason: "new commits since head1111", rmLabel: []string{"bot approved"},
+			addLabel: []string{"bot reviewing"},
+			check: func(t *testing.T, d Decision) {
+				if d.State.Rounds != 0 || d.State.CIAttempts != 0 || !d.ClearThreads {
+					t.Errorf("human push should reset budget: %+v", d)
+				}
+				if d.State.LastSeenHead != "head2222bbbb" {
+					t.Errorf("last seen head not updated")
+				}
+			}},
+		{name: "bot commit keeps budget", in: input(func(in *Input) {
+			in.State.Rounds = 2
+			in.PR.Head = model.Commit{OID: "head3333", Message: "fix\n\nCodebot-Task: 12"}
+		}), want: ActReview, check: func(t *testing.T, d Decision) {
+			if d.State.Rounds != 2 || d.ClearThreads {
+				t.Errorf("bot push must not reset budget: %+v", d)
+			}
+		}},
+		{name: "first sight reviews", in: input(func(in *Input) { in.State = store.PRState{} }),
+			want: ActReview, reason: "not reviewed"},
+
+		// scope
+		{name: "draft processed by default", in: input(func(in *Input) { in.PR.IsDraft = true }), want: ActApprove},
+		{name: "draft skipped when disabled", in: input(func(in *Input) {
+			in.PR.IsDraft = true
+			in.Policy.Scope.ProcessDrafts = false
+		}), want: ActSkip},
+		{name: "unlisted fork skipped", in: input(func(in *Input) {
+			in.PR.IsCrossRepo, in.PR.HeadOwner = true, "stranger"
+			in.PR.Labels = []string{"bot approved"}
+		}), want: ActSkip, reason: "stranger"},
+		{name: "allowlisted fork ok", in: input(func(in *Input) {
+			in.PR.IsCrossRepo, in.PR.HeadOwner = true, strings.ToUpper(bot)
+		}), want: ActApprove},
+		{name: "skip label", in: input(func(in *Input) { in.PR.Labels = []string{"bot skip"} }), want: ActSkip},
+		{name: "ignored author", in: input(func(in *Input) {
+			in.Policy.Scope.IgnoreAuthors = []string{"ALICE"}
+		}), want: ActSkip},
+		{name: "base branch filter", in: input(func(in *Input) {
+			in.Policy.Scope.BaseBranches = []string{"release"}
+		}), want: ActSkip},
+
+		// conflicts
+		{name: "conflict resolved first, even before review", in: input(func(in *Input) {
+			in.PR.Mergeable = model.Conflicting
+			in.State.LastReviewedSHA = ""
+		}), want: ActResolveConflicts, addLabel: []string{"bot fixing"}},
+		{name: "conflict cap", in: input(func(in *Input) {
+			in.PR.Mergeable = model.Conflicting
+			in.State.ConflictAttempts = 2
+		}), want: ActMarkStuck, addLabel: []string{"bot stuck"}},
+		{name: "conflict, read-only repo", in: input(func(in *Input) {
+			in.PR.Mergeable = model.Conflicting
+			in.Perm = model.PermRead
+		}), want: ActWait, reason: "cannot push"},
+		{name: "conflict, proactive off", in: input(func(in *Input) {
+			in.PR.Mergeable = model.Conflicting
+			in.Policy.Conflicts.Proactive = false
+		}), want: ActWait, reason: "proactive is off"},
+		{name: "mergeability unknown", in: input(func(in *Input) { in.PR.Mergeable = model.MergeUnknown }),
+			want: ActWait, reason: "mergeability"},
+
+		// threads
+		{name: "bot finding needs fix", in: input(func(in *Input) {
+			in.PR.Threads = []model.Thread{botFinding("T1", "nit"), {ID: "T0", IsResolved: true}}
+		}), want: ActFixReview, addLabel: []string{"bot fixing"},
+			check: func(t *testing.T, d Decision) {
+				if len(d.Threads) != 1 || d.Threads[0].ID != "T1" {
+					t.Errorf("threads %+v", d.Threads)
+				}
+			}},
+		{name: "nit not blocking when configured", in: input(func(in *Input) {
+			in.PR.Threads = []model.Thread{botFinding("T1", "nit")}
+			in.Policy.Review.BlockingSeverities = []string{"blocking", "important"}
+		}), want: ActApprove},
+		{name: "human collaborator thread", in: input(func(in *Input) {
+			in.PR.Threads = []model.Thread{humanThread("H1", "COLLABORATOR")}
+		}), want: ActFixReview},
+		{name: "drive-by contributor thread ignored", in: input(func(in *Input) {
+			in.PR.Threads = []model.Thread{humanThread("H1", "CONTRIBUTOR")}
+		}), want: ActApprove},
+		{name: "round cap", in: input(func(in *Input) {
+			in.PR.Threads = []model.Thread{botFinding("T1", "blocking")}
+			in.State.Rounds = 3
+		}), want: ActMarkStuck, reason: "after 3 fix round"},
+		{name: "declined thread blocks -> stuck", in: input(func(in *Input) {
+			th := humanThread("H1", "OWNER")
+			th.Comments = append(th.Comments, model.Comment{Author: bot, Body: "I disagree because…"})
+			in.PR.Threads = []model.Thread{th}
+			in.Threads = map[string]store.ThreadRecord{"H1": {ThreadID: "H1", Status: store.ThreadDeclined}}
+		}), want: ActMarkStuck, reason: "declined"},
+		{name: "human reply after decline reopens", in: input(func(in *Input) {
+			th := humanThread("H1", "OWNER")
+			th.Comments = append(th.Comments,
+				model.Comment{Author: bot, Body: "I disagree"},
+				model.Comment{Author: "rev", Association: "OWNER", Body: "no, really fix it"})
+			in.PR.Threads = []model.Thread{th}
+			in.Threads = map[string]store.ThreadRecord{"H1": {ThreadID: "H1", Status: store.ThreadDeclined}}
+		}), want: ActFixReview},
+		{name: "threads before CI", in: input(func(in *Input) {
+			in.PR.Threads = []model.Thread{botFinding("T1", "important")}
+			in.PR.Checks = []model.Check{{Name: "test", State: model.CheckFailure}}
+		}), want: ActFixReview},
+
+		// CI
+		{name: "failing CI", in: input(func(in *Input) {
+			in.PR.Checks = []model.Check{{Name: "test", State: model.CheckFailure}, {Name: "lint", State: model.CheckFailure}}
+		}), want: ActFixCI, check: func(t *testing.T, d Decision) {
+			if d.CISignature != "lint, test" {
+				t.Errorf("signature %q", d.CISignature)
+			}
+		}},
+		{name: "same CI failure after fix -> stuck", in: input(func(in *Input) {
+			in.PR.Checks = []model.Check{{Name: "test", State: model.CheckFailure}}
+			in.State.LastCISignature, in.State.CIAttempts = "test", 1
+		}), want: ActMarkStuck, reason: "same checks"},
+		{name: "repeat check disabled -> retry", in: input(func(in *Input) {
+			in.PR.Checks = []model.Check{{Name: "test", State: model.CheckFailure}}
+			in.State.LastCISignature, in.State.CIAttempts = "test", 1
+			in.Policy.Limits.StuckOnRepeatedCISignature = false
+		}), want: ActFixCI},
+		{name: "CI attempt cap", in: input(func(in *Input) {
+			in.PR.Checks = []model.Check{{Name: "test", State: model.CheckFailure}}
+			in.State.LastCISignature, in.State.CIAttempts = "other", 3
+		}), want: ActMarkStuck, reason: "3 fix attempt"},
+		{name: "ignored failing check", in: input(func(in *Input) {
+			in.PR.Checks = []model.Check{{Name: "codecov/patch", State: model.CheckFailure}}
+			in.Policy.CI.IgnoreChecks = []string{"^codecov/"}
+		}), want: ActApprove},
+		{name: "required check missing", in: input(func(in *Input) {
+			in.Policy.CI.RequiredChecks = []string{"^build$"}
+		}), want: ActWait, reason: "^build$"},
+		{name: "pending check", in: input(func(in *Input) {
+			in.PR.Checks = append(in.PR.Checks, model.Check{Name: "slow", State: model.CheckPending})
+		}), want: ActWait, reason: "pending"},
+		{name: "fix_failures off", in: input(func(in *Input) {
+			in.PR.Checks = []model.Check{{Name: "test", State: model.CheckFailure}}
+			in.Policy.CI.FixFailures = false
+		}), want: ActWait},
+
+		// permissions / forks
+		{name: "read-only repo still reviews", in: input(func(in *Input) {
+			in.Perm = model.PermRead
+			in.State.LastReviewedSHA = ""
+		}), want: ActReview, check: func(t *testing.T, d Decision) {
+			if !d.Labels.Empty() {
+				t.Errorf("no labels without triage: %+v", d.Labels)
+			}
+		}},
+		{name: "read-only repo cannot fix", in: input(func(in *Input) {
+			in.Perm = model.PermRead
+			in.PR.Threads = []model.Thread{botFinding("T1", "blocking")}
+		}), want: ActWait, reason: "cannot push"},
+		{name: "allowlisted fork of other owner without maintainer edits", in: input(func(in *Input) {
+			in.Policy.Scope.ForkOwnerAllowlist = []string{"carol"}
+			in.PR.IsCrossRepo, in.PR.HeadOwner = true, "carol"
+			in.PR.Checks = []model.Check{{Name: "test", State: model.CheckFailure}}
+		}), want: ActWait, reason: "cannot push"},
+
+		// stuck / running
+		{name: "stuck label present", in: input(func(in *Input) {
+			in.PR.Labels = []string{"bot stuck", "bot approved"}
+			in.State.StuckReason = "cap"
+		}), want: ActStuck, rmLabel: []string{"bot approved"}},
+		{name: "stuck label removed by human -> unstick", in: input(func(in *Input) {
+			in.State.StuckReason, in.State.Rounds = "cap", 3
+		}), want: ActApprove, check: func(t *testing.T, d Decision) {
+			if d.State.StuckReason != "" || d.State.Rounds != 0 || !d.ClearThreads {
+				t.Errorf("not unstuck: %+v", d.State)
+			}
+		}},
+		{name: "stuck without label permission stays stuck", in: input(func(in *Input) {
+			in.State.StuckReason = "cap"
+			in.Perm = model.PermRead
+		}), want: ActStuck},
+		{name: "human push unsticks", in: input(func(in *Input) {
+			in.State.StuckReason = "cap"
+			in.Perm = model.PermRead
+			in.PR.Head = model.Commit{OID: "new", Message: "human fix"}
+		}), want: ActReview},
+		{name: "running task waits and keeps label", in: input(func(in *Input) {
+			in.Running = config.TaskReview
+			in.State.LastReviewedSHA = ""
+			in.PR.Labels = []string{"bot reviewing"}
+		}), want: ActWait, reason: "review task running"},
+		{name: "finished task label removed", in: input(func(in *Input) {
+			in.PR.Labels = []string{"bot fixing"}
+		}), want: ActApprove, addLabel: []string{"bot approved"}, rmLabel: []string{"bot fixing"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := Decide(c.in)
+			if d.Action != c.want {
+				t.Fatalf("action = %s (%s), want %s", d.Action, d.Reason, c.want)
+			}
+			if c.reason != "" && !strings.Contains(d.Reason, c.reason) {
+				t.Errorf("reason %q does not contain %q", d.Reason, c.reason)
+			}
+			for _, l := range c.addLabel {
+				if !slices.Contains(d.Labels.Add, l) {
+					t.Errorf("labels.add %v missing %q", d.Labels.Add, l)
+				}
+			}
+			for _, l := range c.rmLabel {
+				if !slices.Contains(d.Labels.Remove, l) {
+					t.Errorf("labels.remove %v missing %q", d.Labels.Remove, l)
+				}
+			}
+			if c.check != nil {
+				c.check(t, d)
+			}
+		})
+	}
+}
+
+func TestDecideIsIdempotent(t *testing.T) {
+	in := input(func(in *Input) { in.PR.Head = model.Commit{OID: "zzz", Message: "x"} })
+	d1 := Decide(in)
+	in.State = d1.State
+	d2 := Decide(in)
+	if d2.Action != d1.Action || d2.StateChanged {
+		t.Errorf("second pass changed things: %+v vs %+v", d1, d2)
+	}
+}
+
+func TestFindingSeverity(t *testing.T) {
+	if s := FindingSeverity("x\n<!-- codebot:severity=important -->\n"); s != "important" {
+		t.Errorf("got %q", s)
+	}
+	if s := FindingSeverity("plain"); s != "" {
+		t.Errorf("got %q", s)
+	}
+}
