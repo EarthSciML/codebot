@@ -104,6 +104,10 @@ CREATE TABLE IF NOT EXISTS tasks (
   result TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS tasks_pr ON tasks (repo, number, id);
+CREATE TABLE IF NOT EXISTS ci_speed (
+  repo TEXT PRIMARY KEY,
+  checked_until INTEGER NOT NULL
+);
 `
 
 // Open opens (creating if needed) the database at path.
@@ -346,4 +350,25 @@ func (s *Store) LastTaskFinished(repo string, number int) (time.Time, error) {
 		return time.Time{}, err
 	}
 	return time.Unix(fin.Int64, 0), nil
+}
+
+// CISpeedCheckedUntil returns the end of the window the last CI speed check
+// of a repo covered (zero if it was never checked).
+func (s *Store) CISpeedCheckedUntil(repo string) (time.Time, error) {
+	var ts int64
+	err := s.db.QueryRow(`SELECT checked_until FROM ci_speed WHERE repo=?`, repo).Scan(&ts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.Unix(ts, 0), nil
+}
+
+// SetCISpeedCheckedUntil records that a repo's CI jobs up to t have been checked.
+func (s *Store) SetCISpeedCheckedUntil(repo string, t time.Time) error {
+	_, err := s.db.Exec(`INSERT INTO ci_speed (repo, checked_until) VALUES (?,?)
+ON CONFLICT(repo) DO UPDATE SET checked_until=excluded.checked_until`, repo, t.Unix())
+	return err
 }

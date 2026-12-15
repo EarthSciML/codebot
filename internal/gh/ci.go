@@ -3,36 +3,18 @@ package gh
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 )
 
-// JobLog downloads a GitHub Actions job's log and returns its last n lines.
-// (The API redirects to a signed URL; Go does not forward the Authorization
-// header to the other host.)
+// JobLog downloads a GitHub Actions job's log and returns about n lines
+// around the failure (see FailureExcerpt).
 func (c *Client) JobLog(ctx context.Context, owner, name string, jobID int64, n int) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		fmt.Sprintf("%s/repos/%s/%s/actions/jobs/%d/logs", c.baseURL, owner, name, jobID), nil)
+	log, err := c.JobLogRaw(ctx, owner, name, jobID, 64<<20)
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "codebot")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode >= 300 {
-		return "", &APIError{resp.StatusCode, "GET", req.URL.Path, string(body)}
-	}
-	return FailureExcerpt(string(body), n), nil
+	return FailureExcerpt(log, n), nil
 }
 
 // FailureExcerpt returns about n lines of an Actions log around the failure:

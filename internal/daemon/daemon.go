@@ -44,6 +44,26 @@ type Daemon struct {
 	draining atomic.Bool
 	wg       sync.WaitGroup
 	kick     chan struct{}
+	ci       map[string]*ciScan // repo -> CI speed check state (guarded by mu)
+}
+
+// ciScan tracks one repo's periodic CI speed check: a scan of recently
+// completed jobs, then one ci-speed task per slow workflow. The window is
+// recorded as checked once every task has run, so a restart rescans it
+// (workflows that got a PR are skipped as already handled).
+type ciScan struct {
+	scanning bool
+	until    time.Time // end of the window being handled
+	pending  []*ciJob  // slow workflows whose task hasn't finished
+	running  int
+	aborted  bool // a task was killed by shutdown: don't mark the window checked
+	failedAt time.Time
+}
+
+type ciJob struct {
+	sw      worker.SlowWorkflow
+	since   time.Time
+	started bool
 }
 
 // New returns a daemon for cfg.
@@ -54,6 +74,7 @@ func New(cfg *config.Config, w *worker.Worker, st *store.Store, client *gh.Clien
 		queued: map[string]time.Time{},
 		sem:    make(chan struct{}, cfg.MaxConcurrentTasks),
 		kick:   make(chan struct{}, 1),
+		ci:     map[string]*ciScan{},
 	}
 }
 
@@ -158,6 +179,7 @@ type candidate struct {
 	dec     reconcile.Decision
 	since   time.Time // when it was first seen waiting for a slot
 	lastRun time.Time // when its last task finished (zero: never)
+	ci      *ciJob    // set for a ci-speed task instead of a PR task
 }
 
 // pass reconciles every PR once and returns how long to wait before the next.
@@ -191,6 +213,8 @@ func (d *Daemon) pass(ctx context.Context) time.Duration {
 			}
 		}
 	}
+
+	cands = append(cands, d.ciSpeedCandidates(ctx, cfg)...)
 
 	// Forget queue positions of PRs that no longer want a task.
 	d.mu.Lock()
@@ -284,6 +308,12 @@ func (d *Daemon) startOrQueue(ctx context.Context, c candidate) error {
 		default:
 		}
 	}
+	if c.ci != nil {
+		if acquired {
+			d.startCISpeed(ctx, c)
+		}
+		return nil
+	}
 	if !acquired {
 		return d.W.Act(ctx, c.repo, c.perm, c.in, c.dec, worker.ActOptions{NoTasks: true})
 	}
@@ -315,4 +345,145 @@ func (d *Daemon) startOrQueue(ctx context.Context, c candidate) error {
 		}
 	}()
 	return nil
+}
+
+// ciSpeedCandidates starts any due CI speed scans (in the background) and
+// returns the slow workflows waiting for a task slot.
+func (d *Daemon) ciSpeedCandidates(ctx context.Context, cfg *config.Config) []candidate {
+	var out []candidate
+	for _, repo := range cfg.Repos {
+		pol := repo.Policy.CISpeed
+		if !pol.Enabled {
+			continue
+		}
+		name := repo.FullName()
+		d.mu.Lock()
+		sc := d.ci[name]
+		if sc == nil {
+			sc = &ciScan{}
+			d.ci[name] = sc
+		}
+		idle := !sc.scanning && len(sc.pending) == 0 && sc.running == 0
+		backoff := time.Since(sc.failedAt) < repo.Policy.Limits.RetryBackoff.D()
+		for _, j := range sc.pending {
+			if !j.started {
+				out = append(out, candidate{key: name + " ci-speed " + j.sw.Path, repo: repo, ci: j, since: j.since})
+			}
+		}
+		d.mu.Unlock()
+		if !idle || backoff || d.draining.Load() {
+			continue
+		}
+		checked, err := d.Store.CISpeedCheckedUntil(name)
+		if err != nil {
+			d.Log.Error("ci-speed: reading last check", "repo", name, "err", err)
+			continue
+		}
+		now := time.Now()
+		if !checked.IsZero() && now.Before(checked.Add(pol.Interval.D())) {
+			continue
+		}
+		since := checked
+		if since.IsZero() {
+			since = now.Add(-pol.Interval.D())
+		}
+		d.startCIScan(ctx, repo, sc, since, now)
+	}
+	return out
+}
+
+// startCIScan looks for slow jobs in [since, until) in the background.
+func (d *Daemon) startCIScan(ctx context.Context, repo config.Repo, sc *ciScan, since, until time.Time) {
+	name := repo.FullName()
+	busyKey := name + " ci-speed-scan"
+	d.mu.Lock()
+	sc.scanning, sc.until, sc.aborted = true, until, false
+	d.busy[busyKey] = "ci-speed-scan"
+	d.mu.Unlock()
+	d.Log.Info("ci-speed: checking CI jobs", "repo", name, "since", since.Round(time.Second), "until", until.Round(time.Second))
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		slow, err := d.W.FindSlowWorkflows(ctx, repo, since, until)
+		d.mu.Lock()
+		sc.scanning = false
+		delete(d.busy, busyKey)
+		switch {
+		case err != nil:
+			sc.failedAt = time.Now()
+		case len(slow) > 0:
+			for _, sw := range slow {
+				sc.pending = append(sc.pending, &ciJob{sw: sw, since: time.Now()})
+			}
+		}
+		d.mu.Unlock()
+		switch {
+		case err != nil:
+			d.Log.Error("ci-speed: scan failed; will retry", "repo", name, "err", err)
+		case len(slow) == 0:
+			d.Log.Info("ci-speed: no slow workflows", "repo", name)
+			if err := d.Store.SetCISpeedCheckedUntil(name, until); err != nil {
+				d.Log.Error("ci-speed: recording check", "repo", name, "err", err)
+			}
+		default:
+			for _, sw := range slow {
+				d.Log.Info("ci-speed: slow workflow", "repo", name, "workflow", sw.Path,
+					"slow_jobs", len(sw.Slow), "slowest", sw.Slow[0].Duration().Round(time.Second))
+			}
+		}
+		select {
+		case d.kick <- struct{}{}:
+		default:
+		}
+	}()
+}
+
+// startCISpeed runs a ci-speed task in the slot the caller acquired.
+func (d *Daemon) startCISpeed(ctx context.Context, c candidate) {
+	name := c.repo.FullName()
+	d.mu.Lock()
+	sc := d.ci[name]
+	c.ci.started = true
+	sc.running++
+	d.busy[c.key] = "ci-speed"
+	d.mu.Unlock()
+	d.Log.Info("starting task", "repo", name, "task", "ci-speed", "workflow", c.ci.sw.Path,
+		"waited", time.Since(c.since).Round(time.Second))
+	d.wg.Add(1)
+	go func() {
+		res, err := d.W.CISpeed(ctx, c.repo, c.ci.sw, true)
+		d.mu.Lock()
+		delete(d.busy, c.key)
+		sc.running--
+		for i, j := range sc.pending {
+			if j == c.ci {
+				sc.pending = append(sc.pending[:i], sc.pending[i+1:]...)
+				break
+			}
+		}
+		if ctx.Err() != nil {
+			sc.aborted = true
+		}
+		done := len(sc.pending) == 0 && sc.running == 0
+		aborted, until := sc.aborted, sc.until
+		d.mu.Unlock()
+		<-d.sem
+		d.wg.Done()
+		switch {
+		case err != nil:
+			d.Log.Error("ci-speed task ended with error", "repo", name, "workflow", c.ci.sw.Path, "err", err)
+		default:
+			d.Log.Info("ci-speed task done", "repo", name, "workflow", c.ci.sw.Path, "status", res.Status,
+				"pr", res.PRURL, "summary", res.Summary)
+		}
+		if done && !aborted {
+			if err := d.Store.SetCISpeedCheckedUntil(name, until); err != nil {
+				d.Log.Error("ci-speed: recording check", "repo", name, "err", err)
+			}
+		}
+		select {
+		case d.kick <- struct{}{}:
+		default:
+		}
+	}()
 }

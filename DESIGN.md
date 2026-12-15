@@ -108,6 +108,7 @@ All tasks run `codex exec` non-interactively in a worktree checked out at the PR
 | `fix-review` | workspace-write + network | per thread: `fixed` / `declined` (+reason) / `needs_human`, reply text | Commits, pushes, replies to each thread, resolves threads it `fixed` (bot- and human-authored; governed by `resolve_fixed_threads`) |
 | `fix-ci` | workspace-write + network | summary, `fixed` bool, reproduced-locally bool | Commits, pushes |
 | `resolve-conflicts` | workspace-write + network | summary of resolution | Commits merge, pushes |
+| `ci-speed` | workspace-write + network | `changed`/`no_change`, PR title, body, commit message | Commits, pushes a new `codebot/ci-speed/<workflow>-<time>` branch, opens a PR |
 
 * **Review prompt:** "Conduct a static, adversarial review…": hunt for correctness bugs,
   security issues, race conditions, broken edge cases, and missing tests. Codex is told the
@@ -133,6 +134,21 @@ All tasks run `codex exec` non-interactively in a worktree checked out at the PR
   (package caches such as `~/.cargo`, `~/.julia`), which widens what codex can modify.
 * **Commits:** codebot, not codex, runs `git add -A && git commit` (refusing files
   > 10 MB) as `github_user` with its GitHub noreply email unless `commit.author_*` is set.
+
+### Daily CI speed check (`ci_speed`)
+
+Every `ci_speed.interval` (24 h) per repo, codebot lists the Actions jobs that completed since its
+last check and groups them by workflow. For each workflow with a job longer than
+`max_job_duration` (30 min) and no open codebot CI-speed PR, it runs a `ci-speed` task on a checkout
+of the default branch. Codex gets the job list with step timings, the full logs of the slowest
+jobs, and the repo's PR history (descriptions and discussion of CI-related PRs, so it can learn
+from earlier attempts). At most `max_workflows_per_check` (2) workflows get a task per check, slowest
+first; the rest are picked up on later days. Workflows without a file in the repo (`dynamic/…`,
+such as default CodeQL) are skipped. It is told to shorten slow tests to minimal reproducers, delete
+low-information tests, or make code and caches faster, and never to split jobs. If it changed
+anything, codebot pushes a branch and opens a PR, which it then reviews like any other. The scan
+uses no task slot; each `ci-speed` task takes one. The window counts as checked once all its tasks
+have run, so a restart mid-way rescans it. Task records use PR number 0.
 
 ## Loop guards → `bot stuck`
 

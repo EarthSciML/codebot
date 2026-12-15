@@ -21,12 +21,16 @@ func TestBuiltinPromptsRender(t *testing.T) {
 			{Check: model.Check{Name: "test", Conclusion: "FAILURE"}, LogPath: "/log"},
 			{Check: model.Check{Name: "ext", Conclusion: "FAILURE"}, Output: "boom"},
 		}},
+		config.TaskCISpeed: ciSpeedPromptData{Repo: "o/r", Workflow: "CI", WorkflowPath: ".github/workflows/ci.yml",
+			Branch: "main", BaseSHA: "b", Threshold: "30 min", DataPath: "/jobs.md", HistoryPath: "/hist.md",
+			Logs: []ciLog{{Job: "test (1.11)", Duration: "47 min", Path: "/logs/1.log"}}},
 	}
 	want := map[string][]string{
 		config.TaskReview:           {"changes made since then", "merge of the base branch", "/inc"},
 		config.TaskFixReview:        {"PRRT_1", "a.go`:3", "rev** (OWNER)"},
 		config.TaskResolveConflicts: {"- `a.go`", "git log --oneline mb..h"},
 		config.TaskFixCI:            {"### test — FAILURE", "`/log`", "boom"},
+		config.TaskCISpeed:          {"workflow CI", "under 30 min", "splitting it into multiple CI jobs", "- test (1.11) (47 min): `/logs/1.log`", "previous attempts to speed up", "`/hist.md`"},
 	}
 	for _, kind := range config.TaskKinds {
 		out, err := prompts.Render("", kind, cases[kind])

@@ -83,6 +83,7 @@ type Policy struct {
 	Review     Review    `yaml:"review"`
 	CI         CI        `yaml:"ci"`
 	Conflicts  Conflicts `yaml:"conflicts"`
+	CISpeed    CISpeed   `yaml:"ci_speed"`
 	Limits     Limits    `yaml:"limits"`
 	Codex      Codex     `yaml:"codex"`
 	PromptsDir string    `yaml:"prompts_dir"`
@@ -131,6 +132,25 @@ type Conflicts struct {
 	Strategy  string `yaml:"strategy"` // merge
 }
 
+// CISpeed is the periodic check for slow CI jobs. Every interval, codebot
+// looks at the Actions jobs that completed since its last check; for each
+// workflow with a job that ran longer than max_job_duration it runs a codex
+// task that tries to speed the workflow up, and opens a PR with the result.
+type CISpeed struct {
+	Enabled        bool     `yaml:"enabled"`
+	Interval       Duration `yaml:"interval"`
+	MaxJobDuration Duration `yaml:"max_job_duration"`
+	// IgnoreWorkflows are regexes matched against workflow names and paths.
+	IgnoreWorkflows []string `yaml:"ignore_workflows"`
+	// LogsPerWorkflow is how many of the slowest jobs' full logs are given
+	// to codex (one per distinct job name).
+	LogsPerWorkflow int `yaml:"logs_per_workflow"`
+	// MaxWorkflowsPerCheck caps the ci-speed tasks (and PRs) one check
+	// starts, slowest workflows first; 0 = no cap. The rest are picked up
+	// by later checks.
+	MaxWorkflowsPerCheck int `yaml:"max_workflows_per_check"`
+}
+
 type Limits struct {
 	MaxRounds                  int      `yaml:"max_rounds"`
 	MaxCIAttempts              int      `yaml:"max_ci_attempts"`
@@ -176,9 +196,10 @@ const (
 	TaskFixReview        = "fix-review"
 	TaskFixCI            = "fix-ci"
 	TaskResolveConflicts = "resolve-conflicts"
+	TaskCISpeed          = "ci-speed"
 )
 
-var TaskKinds = []string{TaskReview, TaskFixReview, TaskFixCI, TaskResolveConflicts}
+var TaskKinds = []string{TaskReview, TaskFixReview, TaskFixCI, TaskResolveConflicts, TaskCISpeed}
 
 // ForTask returns the effective codex settings for a task kind.
 func (c Codex) ForTask(kind string) CodexSettings {
@@ -255,6 +276,14 @@ func BuiltinPolicy() Policy {
 			LogTailLines:   400,
 		},
 		Conflicts: Conflicts{Proactive: true, Strategy: "merge"},
+		CISpeed: CISpeed{
+			Enabled:              false,
+			Interval:             Duration(24 * time.Hour),
+			MaxJobDuration:       Duration(30 * time.Minute),
+			IgnoreWorkflows:      []string{},
+			LogsPerWorkflow:      3,
+			MaxWorkflowsPerCheck: 2,
+		},
 		Limits: Limits{
 			MaxRounds:                  3,
 			MaxBotLineRatio:            1.0,
@@ -277,6 +306,7 @@ func BuiltinPolicy() Policy {
 				TaskFixReview:        {Sandbox: "workspace-write", Network: boolp(true)},
 				TaskFixCI:            {Sandbox: "workspace-write", Network: boolp(true)},
 				TaskResolveConflicts: {Sandbox: "workspace-write", Network: boolp(true)},
+				TaskCISpeed:          {Sandbox: "workspace-write", Network: boolp(true)},
 			},
 		},
 		Labels: Labels{
@@ -527,6 +557,14 @@ func validatePolicy(where string, p Policy) []string {
 	if p.CI.LogTailLines < 1 {
 		add("ci.log_tail_lines must be >= 1")
 	}
+	for _, re := range p.CISpeed.IgnoreWorkflows {
+		if _, err := regexp.Compile(re); err != nil {
+			add("ci_speed: bad workflow regex %q: %v", re, err)
+		}
+	}
+	if p.CISpeed.Interval.D() < time.Hour || p.CISpeed.MaxJobDuration.D() < time.Minute || p.CISpeed.LogsPerWorkflow < 0 || p.CISpeed.MaxWorkflowsPerCheck < 0 {
+		add("ci_speed: interval must be >= 1h, max_job_duration >= 1m, logs_per_workflow and max_workflows_per_check >= 0")
+	}
 	if p.Conflicts.Strategy != "merge" {
 		add("conflicts.strategy must be merge (rebase/force-push is not supported)")
 	}
@@ -617,4 +655,15 @@ func (r Review) Blocks(sev string, round int) bool {
 		return slices.Contains(r.LaterRoundBlockingSeverities, sev)
 	}
 	return slices.Contains(r.BlockingSeverities, sev)
+}
+
+// IgnoresWorkflow reports whether a workflow (by name or path) is excluded
+// from the CI speed check.
+func (c CISpeed) IgnoresWorkflow(name, path string) bool {
+	for _, p := range c.IgnoreWorkflows {
+		if re, err := regexp.Compile(p); err == nil && (re.MatchString(name) || re.MatchString(path)) {
+			return true
+		}
+	}
+	return false
 }

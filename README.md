@@ -3,7 +3,8 @@
 A daemon that watches GitHub repositories and uses [codex](https://github.com/openai/codex) to shepherd
 pull requests. It reviews each new commit adversarially, pushes fixes for review comments, failing CI
 and merge conflicts, and labels the PR `bot approved` once everything is reviewed, resolved and green.
-It never merges. See [DESIGN.md](DESIGN.md) for how it works.
+It never merges. Once a day it also looks for CI jobs that took over 30 minutes and opens a PR that
+tries to speed them up. See [DESIGN.md](DESIGN.md) for how it works.
 
 ## Install
 

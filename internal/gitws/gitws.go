@@ -108,16 +108,9 @@ func (w *Workspace) Sync(ctx context.Context, fullName string, number int, baseR
 	unlock := w.lock(fullName)
 	defer unlock()
 
-	mirror := w.mirrorPath(fullName)
-	if _, err := os.Stat(filepath.Join(mirror, "HEAD")); err != nil {
-		if err := os.MkdirAll(filepath.Dir(mirror), 0o755); err != nil {
-			return "", "", err
-		}
-		url := w.RemoteBase + fullName + ".git"
-		if _, err := w.git(ctx, "", nil, "clone", "--bare", "--quiet", url, mirror); err != nil {
-			os.RemoveAll(mirror)
-			return "", "", err
-		}
+	mirror, err := w.ensureMirror(ctx, fullName)
+	if err != nil {
+		return "", "", err
 	}
 	prRef := "refs/codebot/pr/" + strconv.Itoa(number)
 	baseLocal := "refs/codebot/base/" + baseRef
@@ -133,6 +126,37 @@ func (w *Workspace) Sync(ctx context.Context, fullName string, number int, baseR
 		return "", "", err
 	}
 	return head, base, nil
+}
+
+// ensureMirror clones the bare mirror if it doesn't exist yet. Hold the lock.
+func (w *Workspace) ensureMirror(ctx context.Context, fullName string) (string, error) {
+	mirror := w.mirrorPath(fullName)
+	if _, err := os.Stat(filepath.Join(mirror, "HEAD")); err != nil {
+		if err := os.MkdirAll(filepath.Dir(mirror), 0o755); err != nil {
+			return "", err
+		}
+		url := w.RemoteBase + fullName + ".git"
+		if _, err := w.git(ctx, "", nil, "clone", "--bare", "--quiet", url, mirror); err != nil {
+			os.RemoveAll(mirror)
+			return "", err
+		}
+	}
+	return mirror, nil
+}
+
+// FetchBranch fetches a branch into refs/codebot/base/<branch> and returns its tip.
+func (w *Workspace) FetchBranch(ctx context.Context, fullName, branch string) (string, error) {
+	unlock := w.lock(fullName)
+	defer unlock()
+	mirror, err := w.ensureMirror(ctx, fullName)
+	if err != nil {
+		return "", err
+	}
+	local := "refs/codebot/base/" + branch
+	if _, err := w.git(ctx, mirror, nil, "fetch", "--quiet", "--no-tags", "origin", "+refs/heads/"+branch+":"+local); err != nil {
+		return "", err
+	}
+	return w.git(ctx, mirror, nil, "rev-parse", local)
 }
 
 // Worktree is a checkout for one task.

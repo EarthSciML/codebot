@@ -39,6 +39,16 @@ defaults:
   conflicts:
     proactive: true
     strategy: merge                           # merge only; never rebase/force-push
+  ci_speed:
+    # Daily: for each workflow with a job that ran longer than max_job_duration
+    # since the last check, codex tries to speed it up and codebot opens a PR
+    # (skipped while an earlier codebot CI-speed PR for that workflow is open).
+    enabled: true
+    interval: 24h
+    max_job_duration: 30m
+    ignore_workflows: []                      # regexes on workflow name or path
+    logs_per_workflow: 3                      # full logs of the slowest jobs given to codex
+    max_workflows_per_check: 2                # slowest first; the rest wait for later checks
   limits:
     max_rounds: 6                             # review -> fix cycles per PR
     max_bot_line_ratio: 1.0                   # stuck before a fix-review once codebot's added lines
@@ -61,6 +71,7 @@ defaults:
       fix-review:        {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup]}
       fix-ci:            {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup]}
       resolve-conflicts: {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup]}
+      ci-speed:          {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup]}
   prompts_dir: ""                             # empty = built-in prompts
   labels:
     # Optional status labels; set to "" to disable.

@@ -3,6 +3,7 @@ package store
 import (
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestRoundTrip(t *testing.T) {
@@ -86,4 +87,23 @@ func TestResetFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Close()
+}
+
+func TestCISpeedCheckedUntil(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got, err := s.CISpeedCheckedUntil("o/r"); err != nil || !got.IsZero() {
+		t.Fatalf("fresh: %v %v", got, err)
+	}
+	for _, ts := range []int64{1000, 2000} {
+		if err := s.SetCISpeedCheckedUntil("o/r", time.Unix(ts, 0)); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := s.CISpeedCheckedUntil("o/r"); got.Unix() != ts {
+			t.Fatalf("got %v want %d", got, ts)
+		}
+	}
 }
