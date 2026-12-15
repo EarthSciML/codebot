@@ -26,6 +26,7 @@ const (
 
 // Check is one CI check run or commit status on the PR head.
 type Check struct {
+	ID         int64 // check run id (== Actions job id); 0 for commit statuses
 	Name       string
 	State      CheckState
 	Conclusion string // raw provider conclusion/state, for logs

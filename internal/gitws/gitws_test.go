@@ -105,3 +105,53 @@ func TestSyncCommitPush(t *testing.T) {
 		t.Error("want refusal for large file")
 	}
 }
+
+func TestMergeConflict(t *testing.T) {
+	ctx := context.Background()
+	base, _ := origin(t)
+	remote := strings.TrimPrefix(base, "file://") + "o/r.git"
+	// Make main and the PR both change a.txt.
+	tmp := t.TempDir()
+	run(t, tmp, "clone", "-q", remote, "c")
+	c := filepath.Join(tmp, "c")
+	run(t, c, "checkout", "-q", "main")
+	os.WriteFile(filepath.Join(c, "a.txt"), []byte("main\n"), 0o644)
+	run(t, c, "commit", "-qam", "main change")
+	run(t, c, "push", "-q", "origin", "main")
+	run(t, c, "checkout", "-q", "feat")
+	os.WriteFile(filepath.Join(c, "a.txt"), []byte("feat\n"), 0o644)
+	run(t, c, "commit", "-qam", "feat change")
+	run(t, c, "push", "-q", "origin", "feat")
+	run(t, remote, "update-ref", "refs/pull/1/head", run(t, c, "rev-parse", "HEAD"))
+
+	ws := New(t.TempDir(), "")
+	ws.RemoteBase = base
+	head, _, err := ws.Sync(ctx, "o/r", 1, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt, err := ws.AddWorktree(ctx, "o/r", 1, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wt.Remove(ctx)
+	who := Identity{"bot", "bot@x"}
+	sha, conflicts, err := wt.Merge(ctx, who, "refs/codebot/base/main", "Merge main")
+	if err != nil || sha != "" || len(conflicts) != 1 || conflicts[0] != "a.txt" {
+		t.Fatalf("merge: %q %v %v", sha, conflicts, err)
+	}
+	if _, err := wt.FinishMerge(ctx, who, conflicts, "Merge main"); err == nil {
+		t.Fatal("markers still present; want error")
+	}
+	os.WriteFile(filepath.Join(wt.Dir, "a.txt"), []byte("main+feat\n"), 0o644)
+	sha, err = wt.FinishMerge(ctx, who, conflicts, "Merge main\n\nCodebot-Task: 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parents, _ := wt.Git(ctx, "rev-list", "--parents", "-n1", sha); len(strings.Fields(parents)) != 3 {
+		t.Errorf("not a merge commit: %s", parents)
+	}
+	if err := wt.Push(ctx, "o/r", "feat", sha); err != nil {
+		t.Fatal(err)
+	}
+}

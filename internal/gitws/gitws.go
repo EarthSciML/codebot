@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -231,11 +232,7 @@ func (wt *Worktree) CommitAll(ctx context.Context, who Identity, message string)
 			return "", nil, fmt.Errorf("refusing to commit %s (%d MB); add it to .gitignore or remove it", f, fi.Size()>>20)
 		}
 	}
-	env := []string{
-		"GIT_AUTHOR_NAME=" + who.Name, "GIT_AUTHOR_EMAIL=" + who.Email,
-		"GIT_COMMITTER_NAME=" + who.Name, "GIT_COMMITTER_EMAIL=" + who.Email,
-	}
-	if _, err := wt.ws.git(ctx, wt.Dir, env, "commit", "--quiet", "--no-verify", "-m", message); err != nil {
+	if _, err := wt.ws.git(ctx, wt.Dir, identityEnv(who), "commit", "--quiet", "--no-verify", "-m", message); err != nil {
 		return "", nil, err
 	}
 	sha, err := wt.Git(ctx, "rev-parse", "HEAD")
@@ -251,4 +248,65 @@ func (wt *Worktree) Push(ctx context.Context, headRepo, branch, sha string) erro
 		return fmt.Errorf("%w: %v", ErrRejected, err)
 	}
 	return err
+}
+
+// Merge merges ref into the worktree's HEAD with a merge commit. It returns
+// the merge commit SHA if the merge was clean, or the conflicted paths (and
+// leaves the merge in progress) if not.
+func (wt *Worktree) Merge(ctx context.Context, who Identity, ref, message string) (sha string, conflicts []string, err error) {
+	env := identityEnv(who)
+	_, mergeErr := wt.ws.git(ctx, wt.Dir, env, "merge", "--no-ff", "--no-edit", "-m", message, ref)
+	if mergeErr == nil {
+		sha, err = wt.Git(ctx, "rev-parse", "HEAD")
+		return sha, nil, err
+	}
+	out, err := wt.Git(ctx, "diff", "--name-only", "--diff-filter=U", "-z")
+	if err != nil {
+		return "", nil, err
+	}
+	for _, f := range strings.Split(out, "\x00") {
+		if f != "" {
+			conflicts = append(conflicts, f)
+		}
+	}
+	if len(conflicts) == 0 {
+		return "", nil, mergeErr // failed for another reason
+	}
+	return "", conflicts, nil
+}
+
+var markerRE = regexp.MustCompile(`(?m)^(<{7}|>{7})( |$)|^={7}$`)
+
+// FinishMerge stages the resolved worktree and commits the in-progress merge.
+// It fails if any path still has conflict markers or unmerged entries.
+func (wt *Worktree) FinishMerge(ctx context.Context, who Identity, paths []string, message string) (string, error) {
+	for _, p := range paths {
+		b, err := os.ReadFile(filepath.Join(wt.Dir, p))
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue // resolved by deletion
+			}
+			return "", err
+		}
+		if markerRE.Match(b) {
+			return "", fmt.Errorf("conflict markers remain in %s", p)
+		}
+	}
+	if _, err := wt.Git(ctx, "add", "-A"); err != nil {
+		return "", err
+	}
+	if u, err := wt.Git(ctx, "ls-files", "--unmerged"); err != nil || u != "" {
+		return "", fmt.Errorf("unmerged paths remain: %s %v", u, err)
+	}
+	if _, err := wt.ws.git(ctx, wt.Dir, identityEnv(who), "commit", "--quiet", "--no-verify", "-m", message); err != nil {
+		return "", err
+	}
+	return wt.Git(ctx, "rev-parse", "HEAD")
+}
+
+func identityEnv(who Identity) []string {
+	return []string{
+		"GIT_AUTHOR_NAME=" + who.Name, "GIT_AUTHOR_EMAIL=" + who.Email,
+		"GIT_COMMITTER_NAME=" + who.Name, "GIT_COMMITTER_EMAIL=" + who.Email,
+	}
 }

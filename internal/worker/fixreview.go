@@ -3,13 +3,9 @@ package worker
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
-	"github.com/ctessum/codebot/internal/codex"
 	"github.com/ctessum/codebot/internal/config"
 	"github.com/ctessum/codebot/internal/gitws"
 	"github.com/ctessum/codebot/internal/model"
@@ -73,55 +69,22 @@ type fixPromptData struct {
 // to and resolves them. With post=false it stops after committing locally.
 func (w *Worker) FixReview(ctx context.Context, repo config.Repo, pr model.PR, threads []model.Thread, taskID int64, post bool) (*FixResult, error) {
 	pol := repo.Policy
-	head, _, err := w.WS.Sync(ctx, repo.FullName(), pr.Number, pr.BaseRef)
+	co, err := w.prepare(ctx, repo, pr, taskID)
 	if err != nil {
 		return nil, err
 	}
-	if head != pr.Head.OID {
-		return nil, fmt.Errorf("%w: fetched %.8s, snapshot had %.8s", ErrRaced, head, pr.Head.OID)
-	}
-	wt, err := w.WS.AddWorktree(ctx, repo.FullName(), taskID, head)
-	if err != nil {
-		return nil, err
-	}
-	defer wt.Remove(context.WithoutCancel(ctx))
+	defer co.wt.Remove(context.WithoutCancel(ctx))
+	wt, head := co.wt, co.head
 	res := &FixResult{TaskDir: wt.TaskDir}
 
-	mergeBase, err := wt.Git(ctx, "merge-base", "refs/codebot/base/"+pr.BaseRef, head)
-	if err != nil {
-		return nil, err
-	}
-	fullDiff, err := wt.Git(ctx, "diff", "--no-color", "--no-ext-diff", mergeBase, head)
-	if err != nil {
-		return nil, err
-	}
-	info, err := w.GH.PullRequest(ctx, repo.Owner, repo.Name, pr.Number)
-	if err != nil {
-		return nil, err
-	}
-	data := fixPromptData{
+	prompt, err := prompts.Render(pol.PromptsDir, config.TaskFixReview, fixPromptData{
 		Repo: repo.FullName(), Number: pr.Number, Title: pr.Title, HeadRef: pr.HeadRef, BaseRef: pr.BaseRef,
-		HeadSHA: head, Threads: threads,
-		ContextPath:  filepath.Join(wt.TaskDir, "context.md"),
-		FullDiffPath: filepath.Join(wt.TaskDir, "full.diff"),
-	}
-	os.WriteFile(data.FullDiffPath, []byte(fullDiff+"\n"), 0o644)
-	os.WriteFile(data.ContextPath, []byte(contextDoc(pr, info.Body)), 0o644)
-
-	prompt, err := prompts.Render(pol.PromptsDir, config.TaskFixReview, data)
+		HeadSHA: head, Threads: threads, ContextPath: co.contextPath, FullDiffPath: co.fullDiffPath,
+	})
 	if err != nil {
 		return nil, err
 	}
-	settings := pol.Codex.ForTask(config.TaskFixReview)
-	if settings.Model, err = codex.ResolveModel(settings.Model); err != nil {
-		return nil, err
-	}
-	w.Log.Info("codex fix-review starting", "pr", prRef(repo, pr), "task", taskID, "threads", len(threads),
-		"model", settings.Model, "effort", settings.ReasoningEffort, "dir", wt.TaskDir)
-	cr, err := codex.Run{
-		Binary: pol.Codex.Binary, Settings: settings, Dir: wt.Dir, TaskDir: wt.TaskDir,
-		Prompt: prompt, Schema: fixSchema(), Timeout: pol.Limits.TaskTimeout.D(),
-	}.Exec(ctx)
+	cr, err := w.runCodex(ctx, repo, pr, config.TaskFixReview, taskID, co, prompt, fixSchema())
 	if err != nil {
 		return nil, err
 	}
@@ -129,8 +92,7 @@ func (w *Worker) FixReview(ctx context.Context, repo config.Repo, pr model.PR, t
 	if err := json.Unmarshal(cr.Output, &out); err != nil {
 		return nil, fmt.Errorf("decoding fix-review output: %w", err)
 	}
-	w.Log.Info("codex fix-review finished", "pr", prRef(repo, pr), "task", taskID, "took", cr.Duration.Round(1e9),
-		"summary", out.Summary)
+	w.Log.Info("fix-review summary", "pr", prRef(repo, pr), "task", taskID, "summary", out.Summary)
 
 	// Commit whatever codex changed.
 	who, err := w.identity(ctx, pol)
@@ -141,16 +103,13 @@ func (w *Worker) FixReview(ctx context.Context, repo config.Repo, pr model.PR, t
 	if msg == "" {
 		msg = "fix: address review feedback"
 	}
-	msg += fmt.Sprintf("\n\n%s: %d", pol.Commit.Trailer, taskID)
-	sha, files, err := wt.CommitAll(ctx, who, msg)
+	sha, files, err := wt.CommitAll(ctx, who, msg+trailer(pol, taskID))
 	if err != nil {
 		return nil, err
 	}
 	res.CommitSHA, res.Files = sha, files
 	if sha != "" {
-		if d, err := wt.Git(ctx, "show", "--no-color", "--stat", "--patch", sha); err == nil {
-			os.WriteFile(filepath.Join(wt.TaskDir, "changes.diff"), []byte(d+"\n"), 0o644)
-		}
+		saveShow(ctx, co, sha)
 	}
 	valid := map[string]bool{}
 	for _, t := range threads {
@@ -173,24 +132,10 @@ func (w *Worker) FixReview(ctx context.Context, repo config.Repo, pr model.PR, t
 
 	// Push, unless the PR moved on while codex worked.
 	if sha != "" {
-		if info, err = w.GH.PullRequest(ctx, repo.Owner, repo.Name, pr.Number); err != nil {
-			return nil, err
-		}
-		if info.HeadSHA != head || info.State != "open" {
-			return nil, fmt.Errorf("%w: head is now %.8s (%s)", ErrRaced, info.HeadSHA, info.State)
-		}
-		headRepo := pr.HeadRepo
-		if headRepo == "" {
-			headRepo = repo.FullName()
-		}
-		if err := wt.Push(ctx, headRepo, pr.HeadRef, sha); err != nil {
-			if errors.Is(err, gitws.ErrRejected) {
-				return nil, fmt.Errorf("%w: %v", ErrRaced, err)
-			}
+		if err := w.push(ctx, repo, pr, co, sha); err != nil {
 			return nil, err
 		}
 		res.Pushed = true
-		w.Log.Info("pushed fix", "pr", prRef(repo, pr), "sha", sha, "files", len(files))
 	}
 
 	// Reply to and resolve threads.

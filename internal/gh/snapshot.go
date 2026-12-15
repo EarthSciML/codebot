@@ -43,7 +43,7 @@ query($owner: String!, $name: String!, $cursor: String) {
                 nodes {
                   __typename
                   ... on CheckRun {
-                    name status conclusion detailsUrl startedAt
+                    databaseId name status conclusion detailsUrl startedAt
                     checkSuite { workflowRun { databaseId } }
                   }
                   ... on StatusContext { context state targetUrl createdAt }
@@ -127,6 +127,7 @@ type rawPR struct {
 type rawContext struct {
 	Typename string `json:"__typename"`
 	// CheckRun
+	DatabaseID int64   `json:"databaseId"`
 	Name       string  `json:"name"`
 	Status     string  `json:"status"`
 	Conclusion *string `json:"conclusion"`
@@ -285,8 +286,11 @@ func normalizeChecks(ctxs []rawContext) []model.Check {
 		var when string
 		switch c.Typename {
 		case "CheckRun":
-			ch = model.Check{Name: c.Name, DetailsURL: c.DetailsURL}
+			ch = model.Check{ID: c.DatabaseID, Name: c.Name, DetailsURL: c.DetailsURL}
 			when = c.StartedAt
+			if when == "" {
+				when = "~" // queued (e.g. a re-run): newer than any timestamp
+			}
 			concl := ""
 			if c.Conclusion != nil {
 				concl = *c.Conclusion

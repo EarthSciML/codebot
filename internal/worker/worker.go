@@ -32,13 +32,7 @@ type Worker struct {
 }
 
 // Implemented reports whether an action can be carried out by this build.
-func Implemented(a reconcile.Action) bool {
-	switch a {
-	case reconcile.ActFixCI, reconcile.ActResolveConflicts:
-		return false
-	}
-	return true
-}
+func Implemented(a reconcile.Action) bool { return true }
 
 // ActOptions tunes Act.
 type ActOptions struct {
@@ -166,8 +160,35 @@ func (w *Worker) runTask(ctx context.Context, repo config.Repo, in reconcile.Inp
 			log.Info("fix-review done", "commit", res.CommitSHA, "files", len(res.Files), "fixed", res.Fixed,
 				"declined", res.Declined, "needs_human", res.NeedHuman, "pushed", res.Pushed, "dir", res.TaskDir)
 		}
+	case reconcile.ActResolveConflicts:
+		var res *ConflictResult
+		if res, err = w.ResolveConflicts(ctx, repo, pr, taskID, post); err == nil {
+			result = fmt.Sprintf(`{"commit":%q,"conflicts":%d,"codex":%v,"pushed":%v,"dir":%q}`,
+				res.CommitSHA, len(res.Conflicts), res.UsedCodex, res.Pushed, res.TaskDir)
+			log.Info("resolve-conflicts done", "commit", res.CommitSHA, "conflicts", res.Conflicts,
+				"codex", res.UsedCodex, "pushed", res.Pushed, "dir", res.TaskDir)
+		}
+	case reconcile.ActFixCI:
+		var res *CIResult
+		if res, err = w.FixCI(ctx, repo, pr, d.FailedChecks, taskID, post); err == nil {
+			result = fmt.Sprintf(`{"status":%q,"commit":%q,"reran":%d,"pushed":%v,"dir":%q}`,
+				res.Status, res.CommitSHA, res.Reran, res.Pushed, res.TaskDir)
+			log.Info("fix-ci done", "status", res.Status, "commit", res.CommitSHA, "reran", res.Reran,
+				"pushed", res.Pushed, "summary", res.Summary, "dir", res.TaskDir)
+		}
 	default:
 		err = fmt.Errorf("task %s not implemented", d.Action)
+	}
+
+	var needsHuman *NeedsHumanError
+	if errors.As(err, &needsHuman) {
+		w.Store.FinishTask(taskID, store.TaskFailed, err.Error())
+		if !post {
+			log.Info("no-post: task concluded a human is needed", "reason", needsHuman.Reason)
+			return nil
+		}
+		w.removeProgressLabel(ctx, repo, in, d, log)
+		return w.markStuck(ctx, repo, in.Perm, in, st, needsHuman.Reason, log)
 	}
 
 	status := store.TaskSucceeded
@@ -188,20 +209,26 @@ func (w *Worker) runTask(ctx context.Context, repo config.Repo, in reconcile.Inp
 				return err
 			}
 		}
-		if in.Perm.CanLabel() {
-			label := repo.Policy.Labels.Fixing
-			if d.Action == reconcile.ActReview {
-				label = repo.Policy.Labels.Reviewing
-			}
-			if err := w.GH.RemoveLabel(context.WithoutCancel(ctx), repo.Owner, repo.Name, pr.Number, label); err != nil {
-				log.Warn("removing progress label", "err", err)
-			}
-		}
+		w.removeProgressLabel(ctx, repo, in, d, log)
 	}
 	if status == store.TaskFailed {
 		return fmt.Errorf("%s %s: %s", d.Action, prRef(repo, pr), result)
 	}
 	return nil
+}
+
+// removeProgressLabel drops the reviewing/fixing label once a task ends.
+func (w *Worker) removeProgressLabel(ctx context.Context, repo config.Repo, in reconcile.Input, d reconcile.Decision, log *slog.Logger) {
+	if !in.Perm.CanLabel() {
+		return
+	}
+	label := repo.Policy.Labels.Fixing
+	if d.Action == reconcile.ActReview {
+		label = repo.Policy.Labels.Reviewing
+	}
+	if err := w.GH.RemoveLabel(context.WithoutCancel(ctx), repo.Owner, repo.Name, in.PR.Number, label); err != nil {
+		log.Warn("removing progress label", "err", err)
+	}
 }
 
 func (w *Worker) markStuck(ctx context.Context, repo config.Repo, perm model.Permission, in reconcile.Input, st store.PRState, reason string, log *slog.Logger) error {

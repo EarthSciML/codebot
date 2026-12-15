@@ -108,9 +108,16 @@ All tasks run `codex exec` non-interactively in a worktree checked out at the PR
 * **Review prompt:** "Conduct a static, adversarial review…": hunt for correctness bugs,
   security issues, race conditions, broken edge cases, and missing tests. Codex is told the
   incremental range `last_reviewed_sha..head` and is given the full PR diff for context.
-* **CI input:** for GitHub Actions, `gh run view --log-failed` (trimmed to the tail of
-  each failing step); for other providers, the check's summary/text + details URL.
-  Written to a file in the worktree that codex reads.
+* **CI input:** for GitHub Actions, each failing job's log via the REST API (last
+  `ci.log_tail_lines` lines, written to `<task>/ci/*.log`); for other providers, the
+  check run's title/summary/text and details URL.
+* **CI outcomes:** codex reports `fixed` (codebot commits and pushes), `infrastructure`
+  (not the PR's fault: codebot re-runs the failed jobs and comments), or `needs_human`
+  (PR marked stuck with codex's explanation). Any code change is pushed regardless.
+* **Conflicts:** codebot runs `git merge --no-ff` of the base; a clean merge is pushed
+  directly, otherwise codex resolves the listed files (codebot verifies no conflict
+  markers or unmerged paths remain, then commits the merge). If codex says the conflict
+  needs a human decision, the PR is marked stuck.
 * **Pushing:** a plain `git push origin HEAD:<branch>` (never `--force`). A non-fast-forward
   rejection means someone pushed meanwhile → discard work, mark task `aborted`, the next
   poll recomputes. The daemon also checks the head SHA right before pushing.
@@ -270,7 +277,7 @@ prompts/              review.md, fix-review.md, fix-ci.md, resolve-conflicts.md
 1. ✅ Config, store, GitHub snapshot + `codebot status` (read-only, verifies auth and the query).
 2. ✅ Reconciler with table tests; `once -dry-run` prints the chosen action.
 3. ✅ `review` task end-to-end (`once -no-post` runs codex without posting).
-4. ✅ `fix-review`; then `resolve-conflicts`, then `fix-ci`.
+4. ✅ `fix-review`, `resolve-conflicts`, `fix-ci`.
 5. Labels, stuck handling, graceful shutdown, then `run` loop.
 
 ## Prerequisites / open items
