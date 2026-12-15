@@ -91,7 +91,7 @@ type Decision struct {
 func Decide(in Input) Decision {
 	d := decide(in)
 	d.StateChanged = d.State != in.State
-	d.Labels = planLabels(in, d)
+	d.Labels = PlanLabels(in, d, true)
 	return d
 }
 
@@ -360,14 +360,16 @@ func ciSignature(failed []model.Check) string {
 	return strings.Join(slices.Compact(names), ", ")
 }
 
-// planLabels diffs the PR's labels against what the decision implies.
-func planLabels(in Input, d Decision) LabelPlan {
+// PlanLabels diffs the PR's labels against what the decision implies.
+// startTask says whether a task action is about to start (and so its
+// progress label should be added); Decide assumes it is.
+func PlanLabels(in Input, d Decision, startTask bool) LabelPlan {
 	if !in.Perm.CanLabel() || d.Action == ActSkip {
 		return LabelPlan{}
 	}
 	l := in.Policy.Labels
 	running := in.Running
-	if d.Action.IsTask() {
+	if d.Action.IsTask() && startTask {
 		running = string(d.Action)
 	}
 	stuck := d.Action == ActStuck || d.Action == ActMarkStuck

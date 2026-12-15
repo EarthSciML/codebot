@@ -325,3 +325,21 @@ func TestFindingSeverity(t *testing.T) {
 		t.Errorf("got %q", s)
 	}
 }
+
+func TestPlanLabelsWithoutStartingTask(t *testing.T) {
+	in := input(func(in *Input) {
+		in.PR.Head = model.Commit{OID: "fix", Message: "x\n\nCodebot-Task: 3"}
+		in.PR.Labels = []string{"bot changes requested", "bot fixing"}
+	})
+	d := Decide(in)
+	if d.Action != ActReview {
+		t.Fatalf("action %s", d.Action)
+	}
+	p := PlanLabels(in, d, false)
+	if slices.Contains(p.Add, "bot reviewing") {
+		t.Error("no progress label when the task is not started")
+	}
+	if !slices.Contains(p.Remove, "bot changes requested") || !slices.Contains(p.Remove, "bot fixing") {
+		t.Errorf("stale labels not removed: %+v", p)
+	}
+}

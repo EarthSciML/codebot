@@ -53,9 +53,26 @@ type ActOptions struct {
 func (w *Worker) Act(ctx context.Context, repo config.Repo, perm model.Permission, in reconcile.Input, d reconcile.Decision, opt ActOptions) error {
 	pr := in.PR
 	log := w.Log.With("pr", prRef(repo, pr), "action", d.Action)
-	if d.Action.IsTask() && (opt.NoTasks || !Implemented(d.Action)) {
-		if !Implemented(d.Action) {
-			log.Info("action not implemented yet; skipping", "reason", d.Reason)
+	startTask := d.Action.IsTask() && !opt.NoTasks && Implemented(d.Action)
+	if d.Action.IsTask() && !Implemented(d.Action) {
+		log.Info("action not implemented yet; skipping", "reason", d.Reason)
+	}
+	if d.Action.IsTask() && !startTask {
+		if opt.NoPost {
+			return nil
+		}
+		// Keep labels and bookkeeping current even when not starting the task.
+		d.Labels = reconcile.PlanLabels(in, d, false)
+		if d.ClearThreads {
+			if err := w.Store.ClearThreads(repo.FullName(), pr.Number); err != nil {
+				return err
+			}
+		}
+		if err := w.applyLabels(ctx, repo, pr, d.Labels, log); err != nil {
+			return err
+		}
+		if d.StateChanged {
+			return w.Store.SavePR(d.State)
 		}
 		return nil
 	}
