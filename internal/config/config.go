@@ -125,6 +125,7 @@ type Limits struct {
 	MaxRounds                  int      `yaml:"max_rounds"`
 	MaxCIAttempts              int      `yaml:"max_ci_attempts"`
 	MaxConflictAttempts        int      `yaml:"max_conflict_attempts"`
+	MaxTaskFailures            int      `yaml:"max_task_failures"` // consecutive errors of one task kind at one head
 	StuckOnRepeatedCISignature bool     `yaml:"stuck_on_repeated_ci_signature"`
 	TaskTimeout                Duration `yaml:"task_timeout"`
 }
@@ -223,6 +224,7 @@ func BuiltinPolicy() Policy {
 			MaxRounds:                  3,
 			MaxCIAttempts:              3,
 			MaxConflictAttempts:        2,
+			MaxTaskFailures:            2,
 			StuckOnRepeatedCISignature: true,
 			TaskTimeout:                Duration(45 * time.Minute),
 		},
@@ -482,8 +484,8 @@ func validatePolicy(where string, p Policy) []string {
 	if p.Conflicts.Strategy != "merge" {
 		add("conflicts.strategy must be merge (rebase/force-push is not supported)")
 	}
-	if p.Limits.MaxRounds < 1 || p.Limits.MaxCIAttempts < 0 || p.Limits.MaxConflictAttempts < 0 {
-		add("limits: max_rounds must be >= 1, other caps >= 0")
+	if p.Limits.MaxRounds < 1 || p.Limits.MaxTaskFailures < 1 || p.Limits.MaxCIAttempts < 0 || p.Limits.MaxConflictAttempts < 0 {
+		add("limits: max_rounds and max_task_failures must be >= 1, other caps >= 0")
 	}
 	if p.Limits.TaskTimeout.D() < time.Minute {
 		add("limits.task_timeout must be at least 1m")

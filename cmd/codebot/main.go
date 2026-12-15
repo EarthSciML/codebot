@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -17,20 +18,25 @@ import (
 
 	"github.com/ctessum/codebot/internal/config"
 	"github.com/ctessum/codebot/internal/gh"
+	"github.com/ctessum/codebot/internal/gitws"
 	"github.com/ctessum/codebot/internal/model"
 	"github.com/ctessum/codebot/internal/reconcile"
 	"github.com/ctessum/codebot/internal/store"
+	"github.com/ctessum/codebot/internal/worker"
 )
 
 const usage = `codebot — shepherd GitHub PRs with codex
 
 Usage:
   codebot status       [-config FILE] [-repo owner/name]
-  codebot once         [-config FILE] -dry-run [-pr owner/name#N]
+  codebot once         [-config FILE] [-dry-run | -no-post] [-pr owner/name#N]
   codebot config check [-config FILE]
   codebot config show  [-config FILE] [owner/name]
 
 The config file defaults to $CODEBOT_CONFIG, then ./codebot.yaml.
+
+once: one reconcile pass. -dry-run prints decisions and runs nothing;
+-no-post runs codex tasks but posts nothing and changes nothing on GitHub.
 `
 
 func main() {
@@ -116,7 +122,51 @@ func cmdConfig(args []string) error {
 type env struct {
 	cfg    *config.Config
 	client *gh.Client
-	st     *store.Store // read-only; nil if no state yet
+	token  string
+	st     *store.Store // nil if read-only and no state yet
+	unlock func()
+}
+
+// setupRW is setup plus the data-dir lock and a writable store.
+func setupRW(ctx context.Context, cfgPath string) (*env, error) {
+	e, err := setup(ctx, cfgPath)
+	if err != nil {
+		return nil, err
+	}
+	if e.st != nil {
+		e.st.Close()
+		e.st = nil
+	}
+	if err := os.MkdirAll(e.cfg.DataDir, 0o755); err != nil {
+		return nil, err
+	}
+	if e.unlock, err = lockDataDir(e.cfg.DataDir); err != nil {
+		return nil, err
+	}
+	if e.st, err = store.Open(filepath.Join(e.cfg.DataDir, "state.db")); err != nil {
+		e.unlock()
+		return nil, err
+	}
+	return e, nil
+}
+
+func lockDataDir(dir string) (func(), error) {
+	f, err := os.OpenFile(filepath.Join(dir, "codebot.lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("another codebot is using %s (lock held)", dir)
+	}
+	f.Truncate(0)
+	fmt.Fprintf(f, "pid %d on %s\n", os.Getpid(), hostname())
+	return func() { syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
+}
+
+func hostname() string {
+	h, _ := os.Hostname()
+	return h
 }
 
 func setup(ctx context.Context, cfgPath string) (*env, error) {
@@ -140,12 +190,15 @@ func setup(ctx context.Context, cfgPath string) (*env, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &env{cfg: cfg, client: client, st: st}, nil
+	return &env{cfg: cfg, client: client, token: tok, st: st}, nil
 }
 
 func (e *env) close() {
 	if e.st != nil {
 		e.st.Close()
+	}
+	if e.unlock != nil {
+		e.unlock()
 	}
 }
 
@@ -175,9 +228,13 @@ func (e *env) evaluate(ctx context.Context, r config.Repo, only int) (model.Repo
 		if err != nil {
 			return snap, nil, err
 		}
+		running, err := e.st.RunningTask(r.FullName(), pr.Number)
+		if err != nil {
+			return snap, nil, err
+		}
 		in := reconcile.Input{
 			PR: pr, State: st, Threads: threads, Policy: r.Policy,
-			BotUser: e.cfg.GitHubUser, Perm: snap.Permission,
+			BotUser: e.cfg.GitHubUser, Perm: snap.Permission, Running: running,
 		}
 		out = append(out, evaluated{pr: pr, in: in, dec: reconcile.Decide(in)})
 	}
@@ -299,12 +356,10 @@ func threadSummary(ts []model.Thread) string {
 func cmdOnce(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("once", flag.ExitOnError)
 	cfgPath := configFlag(fs)
-	dry := fs.Bool("dry-run", false, "print decisions without acting (required for now)")
+	dry := fs.Bool("dry-run", false, "print decisions; run and change nothing")
+	noPost := fs.Bool("no-post", false, "run codex tasks but post nothing and change nothing on GitHub")
 	prRef := fs.String("pr", "", "only this PR, as owner/name#N")
 	fs.Parse(args)
-	if !*dry {
-		return errors.New("acting is not implemented yet; pass -dry-run")
-	}
 
 	var onlyRepo string
 	var onlyNum int
@@ -316,19 +371,41 @@ func cmdOnce(ctx context.Context, args []string) error {
 		}
 		onlyRepo, onlyNum = repo, n
 	}
+	if onlyRepo != "" {
+		if _, ok := mustLoad(*cfgPath).Repo(onlyRepo); !ok {
+			return fmt.Errorf("repo %s not in config", onlyRepo)
+		}
+	}
 
-	e, err := setup(ctx, *cfgPath)
+	var e *env
+	var err error
+	if *dry {
+		e, err = setup(ctx, *cfgPath)
+	} else {
+		e, err = setupRW(ctx, *cfgPath)
+	}
 	if err != nil {
 		return err
 	}
 	defer e.close()
 
-	found := false
+	var w *worker.Worker
+	if !*dry {
+		if n, err := e.st.AbortRunning("aborted: codebot restarted"); err != nil {
+			return err
+		} else if n > 0 {
+			fmt.Printf("marked %d stale running task(s) aborted\n", n)
+		}
+		ws := gitws.New(e.cfg.DataDir, e.token)
+		ws.PruneAll(ctx)
+		w = &worker.Worker{Cfg: e.cfg, GH: e.client, WS: ws, Store: e.st, Log: newLogger(e.cfg.LogLevel), BotUser: e.cfg.GitHubUser}
+	}
+
+	var failures []string
 	for _, r := range e.cfg.Repos {
 		if onlyRepo != "" && !strings.EqualFold(onlyRepo, r.FullName()) {
 			continue
 		}
-		found = true
 		snap, evs, err := e.evaluate(ctx, r, onlyNum)
 		if err != nil {
 			return err
@@ -339,12 +416,37 @@ func cmdOnce(ctx context.Context, args []string) error {
 		}
 		for _, ev := range evs {
 			printDecision(ev)
+			if *dry {
+				continue
+			}
+			if err := w.Act(ctx, r, snap.Permission, ev.in, ev.dec, worker.ActOptions{NoPost: *noPost}); err != nil {
+				failures = append(failures, err.Error())
+				fmt.Fprintf(os.Stderr, "   ERROR: %v\n", err)
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 		}
 	}
-	if !found {
-		return fmt.Errorf("repo %s not in config", onlyRepo)
+	if len(failures) > 0 {
+		return fmt.Errorf("%d PR(s) failed", len(failures))
 	}
 	return nil
+}
+
+func mustLoad(path string) *config.Config {
+	cfg, err := config.Load(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "codebot:", err)
+		os.Exit(1)
+	}
+	return cfg
+}
+
+func newLogger(level string) *slog.Logger {
+	var l slog.Level
+	l.UnmarshalText([]byte(level))
+	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: l}))
 }
 
 func printDecision(ev evaluated) {

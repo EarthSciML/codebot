@@ -115,6 +115,7 @@ All tasks run `codex exec` non-interactively in a worktree checked out at the PR
 ## Loop guards → `bot stuck`
 
 * `max_rounds` (default 3) review→fix cycles per PR.
+* `max_task_failures` (default 2) consecutive errors of the same task kind at the same head.
 * `max_ci_attempts` (default 3) per PR; also stuck immediately if the same failing check
   fails with the same error signature after a fix attempt.
 * `needs_human` from codex, repeated task errors, or a declined finding that is still
@@ -132,9 +133,15 @@ counts toward stuck. A human can resolve that thread to overrule the bot.
 * **Prompt injection:** PR content from forks is attacker-controlled, so only allowlisted
   forks are processed, and human comments count only from authors with write access
   (`OWNER`/`MEMBER`/`COLLABORATOR`).
-* **Codex never sees a GitHub token:** `GH_TOKEN`/`GITHUB_TOKEN` are scrubbed from its env and the
-  worktree's remote has no credentials; only the daemon pushes. Codex's network access
-  (needed to install deps / run tests) is the remaining exposure.
+* **Codex is not handed a GitHub token:** `GH_TOKEN`/`GITHUB_TOKEN`/`SSH_AUTH_SOCK` are
+  scrubbed from its env, `GH_CONFIG_DIR` points at an empty dir, `GIT_SSH_COMMAND=false`,
+  and the worktree has no stored credentials (the daemon passes its token to git only via
+  `GIT_CONFIG_*` env vars). Only the daemon pushes.
+  **Residual risk:** codex runs as the same Unix user, and codex's sandbox allows reading
+  the whole filesystem, so a deliberately malicious agent (e.g. via prompt
+  injection in an allowlisted PR) could read `~/.config/gh/hosts.yml` or `~/.ssh` and, in
+  network-enabled tasks, use them. Full isolation would need a separate Unix user or a
+  container for codex; the fork allowlist is the main mitigation for now.
 * Never merges, never force-pushes, never touches branches other than the PR head.
 
 ## State & restart (Slurm)
@@ -251,7 +258,7 @@ prompts/              review.md, fix-review.md, fix-ci.md, resolve-conflicts.md
 
 1. ✅ Config, store, GitHub snapshot + `codebot status` (read-only, verifies auth and the query).
 2. ✅ Reconciler with table tests; `once -dry-run` prints the chosen action.
-3. `review` task end-to-end on a sandbox repo.
+3. ✅ `review` task end-to-end (`once -no-post` runs codex without posting).
 4. `fix-review`, then `resolve-conflicts`, then `fix-ci`.
 5. Labels, stuck handling, graceful shutdown, then `run` loop.
 

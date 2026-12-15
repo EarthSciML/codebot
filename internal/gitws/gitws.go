@@ -1,0 +1,194 @@
+// Package gitws manages per-repo bare mirrors and per-task worktrees.
+//
+// The GitHub token is passed to git only through environment variables
+// (GIT_CONFIG_*), never written to a config file or put on a command line,
+// so it is not visible in the worktree codex works in or in `ps` output.
+package gitws
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// Workspace owns <data_dir>/mirrors and <data_dir>/tasks.
+type Workspace struct {
+	dataDir string
+	token   string
+
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex // per-mirror lock
+}
+
+// New returns a workspace rooted at dataDir.
+func New(dataDir, token string) *Workspace {
+	return &Workspace{dataDir: dataDir, token: token, locks: map[string]*sync.Mutex{}}
+}
+
+func (w *Workspace) mirrorPath(fullName string) string {
+	return filepath.Join(w.dataDir, "mirrors", fullName+".git")
+}
+
+func (w *Workspace) lock(fullName string) func() {
+	w.mu.Lock()
+	l, ok := w.locks[fullName]
+	if !ok {
+		l = &sync.Mutex{}
+		w.locks[fullName] = l
+	}
+	w.mu.Unlock()
+	l.Lock()
+	return l.Unlock
+}
+
+// authEnv returns environment entries that give git an auth header for github.com.
+func (w *Workspace) authEnv() []string {
+	if w.token == "" {
+		return nil
+	}
+	basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + w.token))
+	return []string{
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=http.https://github.com/.extraheader",
+		"GIT_CONFIG_VALUE_0=AUTHORIZATION: basic " + basic,
+	}
+}
+
+// Git runs git in dir with auth and returns trimmed stdout.
+func (w *Workspace) Git(ctx context.Context, dir string, args ...string) (string, error) {
+	return w.git(ctx, dir, nil, args...)
+}
+
+func (w *Workspace) git(ctx context.Context, dir string, extraEnv []string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	// Ignore the user's global/system git config (e.g. url.insteadOf rewrites
+	// to ssh, credential helpers, hooks) so codebot's git is reproducible.
+	cmd.Env = append(cleanEnv(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=true", "GIT_SSH_COMMAND=false")
+	cmd.Env = append(cmd.Env, w.authEnv()...)
+	cmd.Env = append(cmd.Env, extraEnv...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return stdout.String(), fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
+// cleanEnv is the process environment minus GitHub credentials and any
+// inherited git config overrides.
+func cleanEnv() []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if k == "GH_TOKEN" || k == "GITHUB_TOKEN" || strings.HasPrefix(k, "GIT_CONFIG") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+// Sync makes sure the mirror exists and fetches the PR head and base branch
+// into refs/codebot/pr/<n> and refs/codebot/base/<branch>. It returns the
+// fetched head and base SHAs.
+func (w *Workspace) Sync(ctx context.Context, fullName string, number int, baseRef string) (head, base string, err error) {
+	unlock := w.lock(fullName)
+	defer unlock()
+
+	mirror := w.mirrorPath(fullName)
+	if _, err := os.Stat(filepath.Join(mirror, "HEAD")); err != nil {
+		if err := os.MkdirAll(filepath.Dir(mirror), 0o755); err != nil {
+			return "", "", err
+		}
+		url := "https://github.com/" + fullName + ".git"
+		if _, err := w.git(ctx, "", nil, "clone", "--bare", "--quiet", url, mirror); err != nil {
+			os.RemoveAll(mirror)
+			return "", "", err
+		}
+	}
+	prRef := "refs/codebot/pr/" + strconv.Itoa(number)
+	baseLocal := "refs/codebot/base/" + baseRef
+	if _, err := w.git(ctx, mirror, nil, "fetch", "--quiet", "--no-tags", "origin",
+		"+refs/pull/"+strconv.Itoa(number)+"/head:"+prRef,
+		"+refs/heads/"+baseRef+":"+baseLocal); err != nil {
+		return "", "", err
+	}
+	if head, err = w.git(ctx, mirror, nil, "rev-parse", prRef); err != nil {
+		return "", "", err
+	}
+	if base, err = w.git(ctx, mirror, nil, "rev-parse", baseLocal); err != nil {
+		return "", "", err
+	}
+	return head, base, nil
+}
+
+// Worktree is a checkout for one task.
+type Worktree struct {
+	ws      *Workspace
+	repo    string
+	mirror  string
+	Dir     string // the checkout
+	TaskDir string // parent directory for task files (prompt, schema, logs)
+}
+
+// AddWorktree checks out sha (detached) in <data_dir>/tasks/<taskID>/wt.
+func (w *Workspace) AddWorktree(ctx context.Context, fullName string, taskID int64, sha string) (*Worktree, error) {
+	unlock := w.lock(fullName)
+	defer unlock()
+	mirror := w.mirrorPath(fullName)
+	taskDir := filepath.Join(w.dataDir, "tasks", strconv.FormatInt(taskID, 10))
+	dir := filepath.Join(taskDir, "wt")
+	if err := os.MkdirAll(taskDir, 0o755); err != nil {
+		return nil, err
+	}
+	os.RemoveAll(dir)
+	w.git(ctx, mirror, nil, "worktree", "prune")
+	if _, err := w.git(ctx, mirror, nil, "worktree", "add", "--detach", "--quiet", dir, sha); err != nil {
+		return nil, err
+	}
+	return &Worktree{ws: w, repo: fullName, mirror: mirror, Dir: dir, TaskDir: taskDir}, nil
+}
+
+// Git runs git inside the worktree.
+func (wt *Worktree) Git(ctx context.Context, args ...string) (string, error) {
+	return wt.ws.git(ctx, wt.Dir, nil, args...)
+}
+
+// Remove deletes the checkout but keeps the task directory (logs).
+func (wt *Worktree) Remove(ctx context.Context) error {
+	unlock := wt.ws.lock(wt.repo)
+	defer unlock()
+	_, err := wt.ws.git(ctx, wt.mirror, nil, "worktree", "remove", "--force", wt.Dir)
+	if err != nil {
+		os.RemoveAll(wt.Dir)
+		wt.ws.git(ctx, wt.mirror, nil, "worktree", "prune")
+	}
+	return err
+}
+
+// PruneAll removes every task checkout (used at startup; logs are kept).
+func (w *Workspace) PruneAll(ctx context.Context) {
+	dirs, _ := filepath.Glob(filepath.Join(w.dataDir, "tasks", "*", "wt"))
+	for _, d := range dirs {
+		os.RemoveAll(d)
+	}
+	mirrors, _ := filepath.Glob(filepath.Join(w.dataDir, "mirrors", "*", "*.git"))
+	for _, m := range mirrors {
+		w.git(ctx, m, nil, "worktree", "prune")
+	}
+}
+
+// IsAncestor reports whether a is an ancestor of b.
+func (wt *Worktree) IsAncestor(ctx context.Context, a, b string) bool {
+	_, err := wt.Git(ctx, "merge-base", "--is-ancestor", a, b)
+	return err == nil
+}

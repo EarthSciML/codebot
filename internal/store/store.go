@@ -264,3 +264,43 @@ func (s *Store) RecentTasks(limit int) ([]Task, error) {
 	}
 	return out, rows.Err()
 }
+
+// ConsecutiveFailures counts the most recent tasks of a kind for a PR at a
+// given head that failed, stopping at the first that did not.
+func (s *Store) ConsecutiveFailures(repo string, number int, kind, headSHA string) (int, error) {
+	rows, err := s.db.Query(`SELECT status, head_sha FROM tasks WHERE repo=? AND number=? AND kind=?
+		ORDER BY id DESC LIMIT 20`, repo, number, kind)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var status, head string
+		if err := rows.Scan(&status, &head); err != nil {
+			return 0, err
+		}
+		if status == string(TaskAborted) {
+			continue // restarts and races don't count either way
+		}
+		if status != string(TaskFailed) || head != headSHA {
+			break
+		}
+		n++
+	}
+	return n, rows.Err()
+}
+
+// RunningTask returns the kind of a running task for a PR, or "".
+func (s *Store) RunningTask(repo string, number int) (string, error) {
+	if s == nil {
+		return "", nil
+	}
+	var kind string
+	err := s.db.QueryRow(`SELECT kind FROM tasks WHERE repo=? AND number=? AND status=? ORDER BY id DESC LIMIT 1`,
+		repo, number, TaskRunning).Scan(&kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return kind, err
+}

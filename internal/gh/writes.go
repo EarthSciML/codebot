@@ -1,0 +1,93 @@
+package gh
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+)
+
+// PRInfo is the subset of GET /pulls/{n} codebot needs.
+type PRInfo struct {
+	HeadSHA string
+	Body    string
+	State   string
+}
+
+// PullRequest fetches a PR's current head SHA and description.
+func (c *Client) PullRequest(ctx context.Context, owner, name string, number int) (PRInfo, error) {
+	var out struct {
+		Body  *string `json:"body"`
+		State string  `json:"state"`
+		Head  struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+	}
+	if err := c.REST(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/pulls/%d", owner, name, number), nil, &out); err != nil {
+		return PRInfo{}, err
+	}
+	info := PRInfo{HeadSHA: out.Head.SHA, State: out.State}
+	if out.Body != nil {
+		info.Body = *out.Body
+	}
+	return info, nil
+}
+
+// Review is a posted review.
+type Review struct {
+	ID      int64  `json:"id"`
+	HTMLURL string `json:"html_url"`
+}
+
+// PostReview creates and submits a pull request review. payload must have the
+// shape of the "create a review" API body.
+func (c *Client) PostReview(ctx context.Context, owner, name string, number int, payload any) (Review, error) {
+	var r Review
+	err := c.REST(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews", owner, name, number), payload, &r)
+	return r, err
+}
+
+// Comment posts an issue comment on a PR.
+func (c *Client) Comment(ctx context.Context, owner, name string, number int, body string) error {
+	return c.REST(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/issues/%d/comments", owner, name, number),
+		map[string]string{"body": body}, nil)
+}
+
+// AddLabels adds labels to a PR (GitHub creates unknown labels with a default colour).
+func (c *Client) AddLabels(ctx context.Context, owner, name string, number int, labels []string) error {
+	if len(labels) == 0 {
+		return nil
+	}
+	return c.REST(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/issues/%d/labels", owner, name, number),
+		map[string][]string{"labels": labels}, nil)
+}
+
+// RemoveLabel removes a label from a PR; a missing label is not an error.
+func (c *Client) RemoveLabel(ctx context.Context, owner, name string, number int, label string) error {
+	err := c.REST(ctx, http.MethodDelete,
+		fmt.Sprintf("/repos/%s/%s/issues/%d/labels/%s", owner, name, number, url.PathEscape(label)), nil, nil)
+	var ae *APIError
+	if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
+		return nil
+	}
+	return err
+}
+
+// EnsureLabel creates a repo label if it doesn't exist.
+func (c *Client) EnsureLabel(ctx context.Context, owner, name, label, color, description string) error {
+	err := c.REST(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/labels/%s", owner, name, url.PathEscape(label)), nil, nil)
+	var ae *APIError
+	if err == nil {
+		return nil
+	}
+	if !errors.As(err, &ae) || ae.Status != http.StatusNotFound {
+		return err
+	}
+	err = c.REST(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/labels", owner, name),
+		map[string]string{"name": label, "color": color, "description": description}, nil)
+	if errors.As(err, &ae) && ae.Status == http.StatusUnprocessableEntity {
+		return nil // created concurrently
+	}
+	return err
+}
