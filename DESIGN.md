@@ -71,11 +71,15 @@ already has a task running.
 7. **Checks pending** → wait.
 8. **Everything green, all threads resolved, head reviewed** → add `bot approved`.
 
-**Labels.** `bot reviewing` / `bot fixing` are on only while a task runs.
+**Labels.** `bot reviewing` / `bot fixing` are on while that task runs *or* is the PR's
+next step (queued behind the concurrency limit, or waiting for the next poll), so a PR
+the bot is about to work on always shows it. `bot waiting for CI` is on when pending
+checks are all that stand between the PR and approval.
 `bot changes requested` is on whenever the PR has known outstanding work (unresolved
 actionable threads, failing checks, or a conflict), whatever step is running, so a PR
 waiting between tasks still shows its status. `bot approved` and `bot stuck` are the
-terminal states; both clear `bot changes requested`.
+terminal states; both clear `bot changes requested`. The two status labels
+(`changes_requested`, `waiting_for_ci`) are optional: an empty name disables them.
 
 The order means each fix commit is itself reviewed (step 4) before more fixing, and CI is
 only chased once review is settled (avoids fixing CI on code that's about to change).

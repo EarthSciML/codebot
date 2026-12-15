@@ -183,11 +183,14 @@ type Labels struct {
 	// ChangesRequested stays on while the PR has outstanding work (unresolved
 	// findings, failing CI, conflicts) and is neither approved nor stuck.
 	ChangesRequested string `yaml:"changes_requested"`
-	Reviewing        string `yaml:"reviewing"`
-	Fixing           string `yaml:"fixing"`
-	Approved         string `yaml:"approved"`
-	Stuck            string `yaml:"stuck"`
-	CreateMissing    bool   `yaml:"create_missing"`
+	// WaitingForCI is on while pending checks are all that is left. Both
+	// optional labels are disabled by an empty name.
+	WaitingForCI  string `yaml:"waiting_for_ci"`
+	Reviewing     string `yaml:"reviewing"`
+	Fixing        string `yaml:"fixing"`
+	Approved      string `yaml:"approved"`
+	Stuck         string `yaml:"stuck"`
+	CreateMissing bool   `yaml:"create_missing"`
 }
 
 type Commit struct {
@@ -249,6 +252,7 @@ func BuiltinPolicy() Policy {
 		},
 		Labels: Labels{
 			ChangesRequested: "bot changes requested",
+			WaitingForCI:     "bot waiting for CI",
 			Reviewing:        "bot reviewing",
 			Fixing:           "bot fixing",
 			Approved:         "bot approved",
@@ -518,15 +522,21 @@ func validatePolicy(where string, p Policy) []string {
 		}
 	}
 	l := p.Labels
-	names := []string{l.ChangesRequested, l.Reviewing, l.Fixing, l.Approved, l.Stuck}
-	for _, n := range names {
+	required := []string{l.Reviewing, l.Fixing, l.Approved, l.Stuck}
+	for _, n := range required {
 		if strings.TrimSpace(n) == "" {
-			add("labels: changes_requested, reviewing, fixing, approved and stuck must all be set")
+			add("labels: reviewing, fixing, approved and stuck must all be set")
 			break
 		}
 	}
+	names := required
+	for _, n := range []string{l.ChangesRequested, l.WaitingForCI} {
+		if n != "" {
+			names = append(names, n)
+		}
+	}
 	if len(dedupe(lower(names))) != len(names) {
-		add("labels: changes_requested, reviewing, fixing, approved and stuck must be distinct")
+		add("labels: label names must be distinct")
 	}
 	if p.Commit.Trailer == "" || strings.ContainsAny(p.Commit.Trailer, ": \n") {
 		add("commit.trailer must be a non-empty token without spaces or colons")

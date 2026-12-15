@@ -57,7 +57,10 @@ defaults:
       resolve-conflicts: {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup]}
   prompts_dir: ""                             # empty = built-in prompts
   labels:
+    # Optional status labels; set to "" to disable.
     changes_requested: "bot changes requested"   # on while findings/CI/conflicts are outstanding
+    waiting_for_ci: "bot waiting for CI"         # on while pending checks are all that's left
+    # Required. reviewing/fixing are on while that task runs or is the PR's next step.
     reviewing: "bot reviewing"
     fixing:    "bot fixing"
     approved:  "bot approved"

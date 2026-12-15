@@ -84,6 +84,7 @@ type Decision struct {
 	State        store.PRState  // state to persist (may equal Input.State)
 	StateChanged bool
 	ClearThreads bool // forget thread records (human push / unstick)
+	WaitingForCI bool // only pending/missing checks stand between the PR and approval
 	Labels       LabelPlan
 }
 
@@ -91,7 +92,7 @@ type Decision struct {
 func Decide(in Input) Decision {
 	d := decide(in)
 	d.StateChanged = d.State != in.State
-	d.Labels = PlanLabels(in, d, true)
+	d.Labels = PlanLabels(in, d)
 	return d
 }
 
@@ -204,10 +205,12 @@ func decide(in Input) Decision {
 		d.Reason = "failing checks: " + names
 		return d
 	}
-	if len(missing) > 0 {
-		return wait("required checks not reported: " + strings.Join(missing, ", "))
-	}
-	if len(pendingChecks) > 0 {
+	if len(missing) > 0 || len(pendingChecks) > 0 {
+		// Only CI is left if nothing after this step would block approval.
+		d.WaitingForCI = len(blocked) == 0 && !pr.ThreadsTruncated && pr.Mergeable != model.Conflicting
+		if len(missing) > 0 {
+			return wait("required checks not reported: " + strings.Join(missing, ", "))
+		}
 		return wait(fmt.Sprintf("%d check(s) pending", len(pendingChecks)))
 	}
 
@@ -361,29 +364,34 @@ func ciSignature(failed []model.Check) string {
 }
 
 // PlanLabels diffs the PR's labels against what the decision implies.
-// startTask says whether a task action is about to start (and so its
-// progress label should be added); Decide assumes it is.
-func PlanLabels(in Input, d Decision, startTask bool) LabelPlan {
+//
+// Progress labels (reviewing/fixing) are on while that task runs *or* is the
+// PR's next action (queued, or waiting for the next pass), so a PR the bot is
+// about to work on is never unlabelled. The waiting-for-CI label is on when
+// pending checks are all that stand between the PR and approval. Optional
+// labels with an empty name are never touched.
+func PlanLabels(in Input, d Decision) LabelPlan {
 	if !in.Perm.CanLabel() || d.Action == ActSkip {
 		return LabelPlan{}
 	}
 	l := in.Policy.Labels
-	running := in.Running
-	if d.Action.IsTask() && startTask {
-		running = string(d.Action)
+	next := in.Running
+	if next == "" && d.Action.IsTask() {
+		next = string(d.Action)
 	}
 	stuck := d.Action == ActStuck || d.Action == ActMarkStuck
 	want := map[string]bool{
-		l.Reviewing:        running == config.TaskReview,
-		l.Fixing:           running != "" && running != config.TaskReview,
+		l.Reviewing:        !stuck && next == config.TaskReview,
+		l.Fixing:           !stuck && next != "" && next != config.TaskReview,
 		l.Approved:         d.Action == ActApprove || d.Action == ActDone,
 		l.ChangesRequested: !stuck && hasOutstanding(in),
-	}
-	if stuck {
-		want[l.Reviewing], want[l.Fixing], want[l.Approved] = false, false, false
+		l.WaitingForCI:     d.WaitingForCI,
 	}
 	var p LabelPlan
-	for _, name := range []string{l.ChangesRequested, l.Reviewing, l.Fixing, l.Approved} {
+	for _, name := range []string{l.ChangesRequested, l.WaitingForCI, l.Reviewing, l.Fixing, l.Approved} {
+		if name == "" {
+			continue
+		}
 		has := in.PR.HasLabel(name)
 		if want[name] && !has {
 			p.Add = append(p.Add, name)

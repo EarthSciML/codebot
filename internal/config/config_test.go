@@ -117,3 +117,19 @@ func TestShippedConfigLoads(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestOptionalLabels(t *testing.T) {
+	cfg, err := Parse([]byte(minimal + "defaults: {labels: {changes_requested: \"\", waiting_for_ci: \"\"}}\n"))
+	if err != nil {
+		t.Fatalf("empty optional labels should be allowed: %v", err)
+	}
+	if cfg.Defaults.Labels.WaitingForCI != "" {
+		t.Error("not disabled")
+	}
+	if _, err := Parse([]byte(minimal + "defaults: {labels: {stuck: \"\"}}\n")); err == nil {
+		t.Error("required label may not be empty")
+	}
+	if _, err := Parse([]byte(minimal + "defaults: {labels: {waiting_for_ci: bot stuck}}\n")); err == nil {
+		t.Error("duplicate label names should be rejected")
+	}
+}

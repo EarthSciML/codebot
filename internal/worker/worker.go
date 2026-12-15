@@ -56,7 +56,6 @@ func (w *Worker) Act(ctx context.Context, repo config.Repo, perm model.Permissio
 			return nil
 		}
 		// Keep labels and bookkeeping current even when not starting the task.
-		d.Labels = reconcile.PlanLabels(in, d, false)
 		if d.ClearThreads {
 			if err := w.Store.ClearThreads(repo.FullName(), pr.Number); err != nil {
 				return err
@@ -236,8 +235,8 @@ func (w *Worker) markStuck(ctx context.Context, repo config.Repo, perm model.Per
 	st.StuckReason, st.StuckHead = reason, pr.Head.OID
 	if perm.CanLabel() {
 		plan := reconcile.LabelPlan{Add: []string{l.Stuck}}
-		for _, x := range []string{l.ChangesRequested, l.Reviewing, l.Fixing, l.Approved} {
-			if pr.HasLabel(x) {
+		for _, x := range []string{l.ChangesRequested, l.WaitingForCI, l.Reviewing, l.Fixing, l.Approved} {
+			if x != "" && pr.HasLabel(x) {
 				plan.Remove = append(plan.Remove, x)
 			}
 		}
@@ -260,6 +259,7 @@ func (w *Worker) markStuck(ctx context.Context, repo config.Repo, perm model.Per
 
 var labelColors = map[string][2]string{
 	"changes_requested": {"e99695", "Codebot: findings, failing CI or conflicts outstanding"},
+	"waiting_for_ci":    {"bfd4f2", "Codebot: everything else done; waiting for checks"},
 	"reviewing":         {"fbca04", "Codebot is reviewing this PR"},
 	"fixing":            {"1d76db", "Codebot is pushing fixes to this PR"},
 	"approved":          {"0e8a16", "Codebot: reviewed, findings fixed, CI green"},
@@ -297,7 +297,10 @@ func (w *Worker) ensureLabels(ctx context.Context, repo config.Repo, log *slog.L
 	}
 	l := repo.Policy.Labels
 	ok := true
-	for role, name := range map[string]string{"changes_requested": l.ChangesRequested, "reviewing": l.Reviewing, "fixing": l.Fixing, "approved": l.Approved, "stuck": l.Stuck} {
+	for role, name := range map[string]string{"changes_requested": l.ChangesRequested, "waiting_for_ci": l.WaitingForCI, "reviewing": l.Reviewing, "fixing": l.Fixing, "approved": l.Approved, "stuck": l.Stuck} {
+		if name == "" {
+			continue // disabled optional label
+		}
 		c := labelColors[role]
 		if err := w.GH.EnsureLabel(ctx, repo.Owner, repo.Name, name, c[0], c[1]); err != nil {
 			log.Warn("creating label", "label", name, "err", err)

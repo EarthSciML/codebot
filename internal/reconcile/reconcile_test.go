@@ -326,7 +326,7 @@ func TestFindingSeverity(t *testing.T) {
 	}
 }
 
-func TestPlanLabelsWithoutStartingTask(t *testing.T) {
+func TestProgressLabelForNextTask(t *testing.T) {
 	in := input(func(in *Input) {
 		in.PR.Head = model.Commit{OID: "fix", Message: "x\n\nCodebot-Task: 3"}
 		in.PR.Labels = []string{"bot changes requested", "bot fixing"}
@@ -335,11 +335,42 @@ func TestPlanLabelsWithoutStartingTask(t *testing.T) {
 	if d.Action != ActReview {
 		t.Fatalf("action %s", d.Action)
 	}
-	p := PlanLabels(in, d, false)
-	if slices.Contains(p.Add, "bot reviewing") {
-		t.Error("no progress label when the task is not started")
+	if !slices.Contains(d.Labels.Add, "bot reviewing") {
+		t.Error("next task's progress label should be added before it starts")
 	}
-	if !slices.Contains(p.Remove, "bot changes requested") || !slices.Contains(p.Remove, "bot fixing") {
-		t.Errorf("stale labels not removed: %+v", p)
+	if !slices.Contains(d.Labels.Remove, "bot changes requested") || !slices.Contains(d.Labels.Remove, "bot fixing") {
+		t.Errorf("stale labels not removed: %+v", d.Labels)
+	}
+}
+
+func TestWaitingForCILabel(t *testing.T) {
+	pending := []model.Check{{Name: "slow", State: model.CheckPending}}
+	d := Decide(input(func(in *Input) { in.PR.Checks = pending }))
+	if d.Action != ActWait || !d.WaitingForCI || !slices.Contains(d.Labels.Add, "bot waiting for CI") {
+		t.Errorf("want waiting-for-CI: %+v", d)
+	}
+	// Blocked threads mean CI isn't the only thing left.
+	d = Decide(input(func(in *Input) {
+		in.PR.Checks = pending
+		th := humanThread("H1", "OWNER")
+		th.Comments = append(th.Comments, model.Comment{Author: bot, Body: "no"})
+		in.PR.Threads = []model.Thread{th}
+		in.Threads = map[string]store.ThreadRecord{"H1": {ThreadID: "H1", Status: store.ThreadDeclined}}
+	}))
+	if d.WaitingForCI {
+		t.Error("declined threads also block approval")
+	}
+	// Label comes off once checks finish.
+	d = Decide(input(func(in *Input) { in.PR.Labels = []string{"bot waiting for CI"} }))
+	if d.Action != ActApprove || !slices.Contains(d.Labels.Remove, "bot waiting for CI") {
+		t.Errorf("label should be removed: %+v", d.Labels)
+	}
+	// Disabled by empty name.
+	d = Decide(input(func(in *Input) {
+		in.PR.Checks = pending
+		in.Policy.Labels.WaitingForCI = ""
+	}))
+	if len(d.Labels.Add) != 0 {
+		t.Errorf("disabled label added: %+v", d.Labels)
 	}
 }
