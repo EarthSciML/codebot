@@ -134,6 +134,9 @@ func (r Run) Exec(ctx context.Context) (*Result, error) {
 		return res, ctx.Err()
 	}
 	if runErr != nil {
+		if msg := TranscriptError(transcript); msg != "" {
+			return res, fmt.Errorf("codex exec: %v: %s", runErr, msg)
+		}
 		return res, fmt.Errorf("codex exec: %v; stderr tail: %s", runErr, tail(stderrPath, 15))
 	}
 	out, err := os.ReadFile(outPath)
@@ -175,6 +178,38 @@ func Env(taskDir string) []string {
 		"GIT_ASKPASS=true",
 		"GIT_SSH_COMMAND=false",
 	)
+}
+
+// TranscriptError returns the last error message codex reported in its
+// --json event stream (e.g. a provider refusal), or "".
+func TranscriptError(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var last string
+	for _, line := range strings.Split(string(b), "\n") {
+		if !strings.Contains(line, `"error"`) && !strings.Contains(line, `"turn.failed"`) {
+			continue
+		}
+		var ev struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+			Error   *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			continue
+		}
+		switch {
+		case ev.Type == "turn.failed" && ev.Error != nil && ev.Error.Message != "":
+			last = ev.Error.Message
+		case ev.Type == "error" && ev.Message != "":
+			last = ev.Message
+		}
+	}
+	return last
 }
 
 func expandHome(p string) string {

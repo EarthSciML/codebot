@@ -60,3 +60,14 @@ func TestResolveModel(t *testing.T) {
 		t.Error("want error")
 	}
 }
+
+func TestTranscriptError(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "t.jsonl")
+	os.WriteFile(p, []byte(`{"type":"item.completed","item":{"text":"error"}}
+{"type":"error","message":"flagged"}
+{"type":"turn.failed","error":{"message":"flagged for possible risk"}}
+`), 0o644)
+	if got := TranscriptError(p); got != "flagged for possible risk" {
+		t.Errorf("got %q", got)
+	}
+}
