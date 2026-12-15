@@ -21,10 +21,18 @@ type Finding struct {
 	Body     string `json:"body"`
 }
 
+// FixAssessment is the reviewer's verdict on codebot's own fix commits in
+// an incremental review.
+type FixAssessment struct {
+	Verdict     string `json:"verdict"` // not_applicable | improvement | mixed | regression
+	Explanation string `json:"explanation"`
+}
+
 // Output is codex's final message for a review task.
 type Output struct {
-	Summary  string    `json:"summary"`
-	Findings []Finding `json:"findings"`
+	Summary       string        `json:"summary"`
+	Findings      []Finding     `json:"findings"`
+	FixAssessment FixAssessment `json:"fix_assessment"`
 }
 
 // Schema is the JSON schema given to codex --output-schema.
@@ -34,9 +42,18 @@ func Schema() map[string]any {
 	return map[string]any{
 		"type":                 "object",
 		"additionalProperties": false,
-		"required":             []string{"summary", "findings"},
+		"required":             []string{"summary", "findings", "fix_assessment"},
 		"properties": map[string]any{
 			"summary": map[string]any{"type": "string"},
+			"fix_assessment": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"verdict", "explanation"},
+				"properties": map[string]any{
+					"verdict":     map[string]any{"type": "string", "enum": []string{"not_applicable", "improvement", "mixed", "regression"}},
+					"explanation": map[string]any{"type": "string"},
+				},
+			},
 			"findings": map[string]any{
 				"type": "array",
 				"items": map[string]any{
@@ -241,6 +258,10 @@ func Build(out Output, diff Commentable, p BuildParams) Payload {
 		default:
 			fmt.Fprintf(&b, "Codebot will fix the %d that block approval; the rest are advisory in review round %d.\n", blocking, p.Round)
 		}
+	}
+	if fa := out.FixAssessment; fa.Verdict != "" && fa.Verdict != "not_applicable" {
+		icon := map[string]string{"improvement": "✅", "mixed": "⚖️", "regression": "⚠️"}[fa.Verdict]
+		fmt.Fprintf(&b, "\n**Codebot's own fix commits since the last review:** %s %s. %s\n", icon, fa.Verdict, strings.TrimSpace(fa.Explanation))
 	}
 	if len(overflow) > 0 {
 		b.WriteString("\n#### Findings that could not be posted inline\n\n")

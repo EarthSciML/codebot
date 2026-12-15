@@ -28,6 +28,7 @@ defaults:
     mode: incremental                         # incremental | full
     blocking_severities: [blocking, important, nit]   # first-round findings: all block approval
     later_round_blocking_severities: [blocking]       # rounds 2+: others are advisory only
+    stop_on_fix_regression: true              # stuck if a review judges codebot's own fixes a net regression
     post_event_with_findings: REQUEST_CHANGES  # or COMMENT
     max_inline_comments: 50
   ci:
@@ -40,6 +41,8 @@ defaults:
     strategy: merge                           # merge only; never rebase/force-push
   limits:
     max_rounds: 6                             # review -> fix cycles per PR
+    max_bot_line_ratio: 1.0                   # stuck before a fix-review once codebot's added lines
+    bot_line_allowance: 150                   #   exceed ratio × human-added lines + allowance (0 ratio = off)
     max_ci_attempts: 3
     max_conflict_attempts: 2
     max_task_failures: 2                      # consecutive codex/task errors at one head

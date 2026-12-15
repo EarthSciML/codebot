@@ -142,6 +142,16 @@ All tasks run `codex exec` non-interactively in a worktree checked out at the PR
   `<!-- codebot:round=N -->`) block only if their severity is listed; the rest are posted as
   advisory, and a review with only advisory findings is a COMMENT. Keeps later rounds from
   chasing ever-smaller findings, often in the bot's own fixes, up to the round cap.
+* Growth cap: before a fix-review, if codebot's commits have added more than
+  `max_bot_line_ratio` × human-added lines + `bot_line_allowance` (defaults 1.0 and 150;
+  merges excluded), stuck. The fix prompt also gets the remaining budget.
+* `review.stop_on_fix_regression` (default true): an incremental review that covers codebot's
+  own fix commits also returns a `fix_assessment` verdict (improvement / mixed / regression),
+  shown in the review body; "regression" marks the PR stuck with a suggestion to revert.
+* Prompts push fixes to be minimal: decline findings that need implausible inputs, mark
+  `needs_human` when the smallest fix is substantial, and self-review the diff for regressions.
+  The reviewer is told to calibrate severity to realistic use. (Motivation: on the first 12 PRs,
+  later-round findings were mostly regressions in codebot's own fixes.)
 * Removing `bot stuck` (like a human push) resets the round/CI/conflict budgets, forgets
   thread decisions, and makes earlier task failures stop counting toward `max_task_failures`.
 * `max_task_failures` (default 2) consecutive errors of the same task kind at the same head.

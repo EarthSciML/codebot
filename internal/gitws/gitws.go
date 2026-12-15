@@ -310,3 +310,44 @@ func identityEnv(who Identity) []string {
 		"GIT_COMMITTER_NAME=" + who.Name, "GIT_COMMITTER_EMAIL=" + who.Email,
 	}
 }
+
+// CommitLines summarizes non-merge commits in from..to.
+type CommitLines struct {
+	HumanAdded, BotAdded int
+	BotCommits           []string // "<short sha> <subject>", oldest first
+}
+
+// LinesByAuthor counts lines added in from..to (merges excluded), split by
+// whether the commit carries the bot's trailer.
+func (wt *Worktree) LinesByAuthor(ctx context.Context, from, to, trailer string) (CommitLines, error) {
+	var cl CommitLines
+	out, err := wt.Git(ctx, "log", "--reverse", "--no-merges", "--numstat",
+		"--format=%x00%h %s%x01%(trailers:key="+trailer+",valueonly,separator=%x2C)", from+".."+to)
+	if err != nil {
+		return cl, err
+	}
+	for _, rec := range strings.Split(out, "\x00") {
+		if strings.TrimSpace(rec) == "" {
+			continue
+		}
+		header, stats, _ := strings.Cut(rec, "\n")
+		subject, tr, _ := strings.Cut(header, "\x01")
+		bot := strings.TrimSpace(tr) != ""
+		added := 0
+		for _, l := range strings.Split(stats, "\n") {
+			f := strings.Fields(l)
+			if len(f) >= 3 {
+				if n, err := strconv.Atoi(f[0]); err == nil { // "-" for binary files
+					added += n
+				}
+			}
+		}
+		if bot {
+			cl.BotAdded += added
+			cl.BotCommits = append(cl.BotCommits, subject)
+		} else {
+			cl.HumanAdded += added
+		}
+	}
+	return cl, nil
+}

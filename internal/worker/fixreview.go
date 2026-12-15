@@ -63,6 +63,7 @@ type fixPromptData struct {
 	Number                                 int
 	ContextPath, FullDiffPath              string
 	Threads                                []model.Thread
+	LineBudget                             int // lines codebot may still add (-1: no cap)
 }
 
 // FixReview has codex address review threads, then commits, pushes, replies
@@ -77,9 +78,26 @@ func (w *Worker) FixReview(ctx context.Context, repo config.Repo, pr model.PR, t
 	wt, head := co.wt, co.head
 	res := &FixResult{TaskDir: wt.TaskDir}
 
+	budget := -1 // lines codebot may still add; -1 = no cap
+	if lim := pol.Limits; lim.MaxBotLineRatio > 0 {
+		cl, err := wt.LinesByAuthor(ctx, co.mergeBase, head, pol.Commit.Trailer)
+		if err != nil {
+			return nil, err
+		}
+		allowed := int(lim.MaxBotLineRatio*float64(cl.HumanAdded)) + lim.BotLineAllowance
+		if cl.BotAdded >= allowed {
+			return nil, &NeedsHumanError{Reason: fmt.Sprintf("codebot's commits have added %d lines to this PR, "+
+				"against %d added by humans (cap: %.3g × human + %d = %d). Stopping before its changes outgrow the PR; "+
+				"please review the remaining threads and codebot's commits by hand.",
+				cl.BotAdded, cl.HumanAdded, lim.MaxBotLineRatio, lim.BotLineAllowance, allowed)}
+		}
+		budget = allowed - cl.BotAdded
+	}
+
 	prompt, err := prompts.Render(pol.PromptsDir, config.TaskFixReview, fixPromptData{
 		Repo: repo.FullName(), Number: pr.Number, Title: pr.Title, HeadRef: pr.HeadRef, BaseRef: pr.BaseRef,
 		HeadSHA: head, Threads: threads, ContextPath: co.contextPath, FullDiffPath: co.fullDiffPath,
+		LineBudget: budget,
 	})
 	if err != nil {
 		return nil, err

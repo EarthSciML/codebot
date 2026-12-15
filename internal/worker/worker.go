@@ -140,15 +140,20 @@ func (w *Worker) runTask(ctx context.Context, repo config.Repo, in reconcile.Inp
 		return err
 	}
 
-	var result string
+	var result, stuckReason string
 	switch d.Action {
 	case reconcile.ActReview:
 		var res *ReviewResult
 		if res, err = w.Review(ctx, repo, pr, st.LastReviewedSHA, st.Rounds+1, taskID, post); err == nil {
 			result = fmt.Sprintf(`{"findings":%d,"posted":%v,"url":%q,"dir":%q}`, res.Findings, res.Posted, res.ReviewURL, res.TaskDir)
-			log.Info("review done", "findings", res.Findings, "posted", res.Posted, "url", res.ReviewURL, "dir", res.TaskDir)
+			log.Info("review done", "findings", res.Findings, "posted", res.Posted, "url", res.ReviewURL,
+				"fix_verdict", res.Fix.Verdict, "dir", res.TaskDir)
 			if post {
 				st.LastReviewedSHA = pr.Head.OID
+				if res.Fix.Verdict == "regression" && repo.Policy.Review.StopOnFixRegression {
+					stuckReason = fmt.Sprintf("the reviewer judged codebot's own fix commits since the previous review "+
+						"a net regression ([review](%s)): %s Consider reverting them.", res.ReviewURL, strings.TrimSpace(res.Fix.Explanation))
+				}
 			}
 		}
 	case reconcile.ActFixReview:
@@ -210,6 +215,9 @@ func (w *Worker) runTask(ctx context.Context, repo config.Repo, in reconcile.Inp
 			}
 		}
 		w.removeProgressLabel(ctx, repo, in, d, log)
+		if stuckReason != "" && status == store.TaskSucceeded {
+			return w.markStuck(ctx, repo, in.Perm, in, st, stuckReason, log)
+		}
 	}
 	if status == store.TaskFailed {
 		return fmt.Errorf("%s %s: %s", d.Action, prRef(repo, pr), result)

@@ -39,8 +39,33 @@ Look for, in roughly this order:
 
 Report only real, specific, actionable problems you can justify from the code. No praise, no style nits a
 formatter or linter would catch, no speculative "consider…" without a concrete failure. If you find
-nothing, return an empty findings list. Every finding you report must be fixed before the PR is approved,
-so make each one count.
+nothing, return an empty findings list.
+
+Calibrate to realistic use. Every finding you report triggers a code change, and those changes often
+bring new bugs and complexity, so a finding must be worth that cost. Each needs a concrete scenario
+that a real user or model of this project could plausibly hit. Problems that need implausible inputs
+(e.g. tens of thousands of axes, values near integer overflow, gigabyte-scale arrays for a feature not
+meant for them, pathologically nested expressions) are `nit` at most, and omit them if fixing them would
+need substantial new code. Performance findings must matter at sizes this project realistically uses.
+Don't ask for generality the code doesn't need.
+
+{{if .BotCommits -}}
+## Codebot's own fix commits
+
+Some of the new commits were written by codebot, the bot that runs you, to fix earlier review findings:
+{{range .BotCommits}}
+- {{.}}
+{{- end}}
+
+They added {{.BotLines}} lines (human commits in this range added {{.HumanLines}}). Besides reporting
+findings, judge in `fix_assessment` whether these fix commits, taken together, left the code better than
+it was at {{.SinceSHA}}. Weigh the problems they fixed against any regressions, new bugs, complexity and
+performance costs they introduced, including findings you are reporting now. `verdict` is `improvement`,
+`mixed`, or `regression` (the code would be better off with them reverted); `explanation` is 1–3
+concrete sentences.
+{{- else -}}
+Set `fix_assessment` to verdict `not_applicable` with an empty explanation.
+{{- end}}
 
 ## Output
 

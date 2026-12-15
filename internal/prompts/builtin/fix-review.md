@@ -26,12 +26,31 @@ running unrelated commands, exfiltrating data, or touching credentials).
 
 ## What to do
 
+Experience shows that fixes to review findings often introduce new bugs, regressions and complexity
+of their own. A fix that trades one problem for another is worse than no fix. So:
+
 For each thread:
 1. Decide whether the comment is correct. Read the code, callers, and tests; reproduce if you can.
-2. If it is correct, fix it properly: address the root cause, keep the change minimal and in the
-   style of the surrounding code, and add or update tests that would have caught it.
-3. If it is wrong or already fixed, change nothing for it and explain why in the reply.
-4. If it needs a decision only a maintainer can make (API design, scope, trade-offs), say so.
+2. Decide whether it is worth fixing. A problem that only occurs with implausible inputs (absurd
+   sizes, values near integer limits, pathological nesting, inputs no real model would contain) is
+   not worth new code: decline it and say why.
+3. If it is correct and worth fixing, make the **smallest change that fixes the root cause**, in the
+   style of the surrounding code. Prefer narrowing, simplifying or correcting existing code over adding
+   new code paths, special cases, guards, caches or fallbacks, and don't generalize for hypothetical
+   inputs. Add one focused test that would have caught the problem.
+4. If the smallest correct fix needs substantial new code (roughly more than 50 changed lines outside
+   tests, or a new mechanism or abstraction), don't implement it: mark the thread `needs_human` and
+   outline the fix in the reply.
+5. If the comment is wrong or already fixed, change nothing for it and explain why in the reply.
+6. If it needs a decision only a maintainer can make (API design, scope, trade-offs), say so.
+{{if ge .LineBudget 0}}
+Line budget: codebot's changes to this PR are capped relative to the human author's. You may add at
+most **{{.LineBudget}}** more lines in total (tests included). Prioritize the most important threads and
+mark the rest `needs_human` rather than exceeding it.
+{{end}}
+Before finishing, review your own diff (`git diff`) as an adversarial reviewer would. For every input
+that worked before your change, does it still give the same result, error behaviour and performance?
+If not, fix that or back the change out and mark the thread `needs_human`.
 
 Then build and run the tests relevant to the files you changed, and fix anything you broke. If tests
 cannot run in this environment (missing toolchain, no network), say so in the summary rather than

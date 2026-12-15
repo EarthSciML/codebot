@@ -130,3 +130,16 @@ func TestBuildLaterRoundAdvisory(t *testing.T) {
 		t.Errorf("blocking finding in round 2 should request changes: %s %s", p.Event, p.Comments[0].Body)
 	}
 }
+
+func TestBuildFixAssessment(t *testing.T) {
+	pol := config.BuiltinPolicy().Review
+	out := Output{Summary: "s", FixAssessment: FixAssessment{Verdict: "regression", Explanation: "It broke X."}}
+	p := Build(out, Commentable{}, BuildParams{HeadSHA: "h", Policy: pol})
+	if !strings.Contains(p.Body, "⚠️ regression. It broke X.") {
+		t.Errorf("body missing verdict: %s", p.Body)
+	}
+	out.FixAssessment.Verdict = "not_applicable"
+	if p := Build(out, Commentable{}, BuildParams{HeadSHA: "h", Policy: pol}); strings.Contains(p.Body, "fix commits") {
+		t.Errorf("not_applicable should be omitted: %s", p.Body)
+	}
+}

@@ -155,3 +155,35 @@ func TestMergeConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLinesByAuthor(t *testing.T) {
+	ctx := context.Background()
+	base, prHead := origin(t)
+	ws := New(t.TempDir(), "")
+	ws.RemoteBase = base
+	head, _, err := ws.Sync(ctx, "o/r", 1, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt, err := ws.AddWorktree(ctx, "o/r", 7, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(wt.Dir, "c.txt"), []byte("1\n2\n3\n"), 0o644)
+	if _, _, err := wt.CommitAll(ctx, Identity{"bot", "bot@x"}, "fix: c\n\nCodebot-Task: 9"); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(wt.Dir, "d.txt"), []byte("1\n2\n"), 0o644)
+	if _, _, err := wt.CommitAll(ctx, Identity{"human", "h@x"}, "human: d"); err != nil {
+		t.Fatal(err)
+	}
+	mb, _ := wt.Git(ctx, "merge-base", "refs/codebot/base/main", prHead)
+	cl, err := wt.LinesByAuthor(ctx, mb, "HEAD", "Codebot-Task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// feat commit (b.txt, 1 line) + human d.txt (2) vs bot c.txt (3)
+	if cl.HumanAdded != 3 || cl.BotAdded != 3 || len(cl.BotCommits) != 1 || !strings.HasSuffix(cl.BotCommits[0], " fix: c") {
+		t.Fatalf("got %+v", cl)
+	}
+}

@@ -109,8 +109,11 @@ type Review struct {
 	// after the first (a round = one review→fix cycle since the last human
 	// push). Others are posted as advisory and don't block approval.
 	LaterRoundBlockingSeverities []string `yaml:"later_round_blocking_severities"`
-	PostEventWithFindings        string   `yaml:"post_event_with_findings"` // REQUEST_CHANGES | COMMENT
-	MaxInlineComments            int      `yaml:"max_inline_comments"`
+	// StopOnFixRegression: when an incremental review judges codebot's own
+	// fix commits a net regression, mark the PR stuck instead of fixing on.
+	StopOnFixRegression   bool   `yaml:"stop_on_fix_regression"`
+	PostEventWithFindings string `yaml:"post_event_with_findings"` // REQUEST_CHANGES | COMMENT
+	MaxInlineComments     int    `yaml:"max_inline_comments"`
 }
 
 type CI struct {
@@ -133,6 +136,11 @@ type Limits struct {
 	StuckOnRepeatedCISignature bool     `yaml:"stuck_on_repeated_ci_signature"`
 	TaskTimeout                Duration `yaml:"task_timeout"`
 	RetryBackoff               Duration `yaml:"retry_backoff"` // wait after a failed task before retrying it
+	// Growth cap: before a fix-review, stop (bot stuck) if lines added by
+	// codebot's commits exceed max_bot_line_ratio × lines added by humans
+	// + bot_line_allowance. A ratio of 0 disables the cap.
+	MaxBotLineRatio  float64 `yaml:"max_bot_line_ratio"`
+	BotLineAllowance int     `yaml:"bot_line_allowance"`
 }
 
 // CodexSettings are the knobs that can be set globally or per task.
@@ -233,6 +241,7 @@ func BuiltinPolicy() Policy {
 			Mode:                         "incremental",
 			BlockingSeverities:           []string{"blocking", "important", "nit"},
 			LaterRoundBlockingSeverities: []string{"blocking", "important", "nit"},
+			StopOnFixRegression:          true,
 			PostEventWithFindings:        "REQUEST_CHANGES",
 			MaxInlineComments:            50,
 		},
@@ -245,6 +254,8 @@ func BuiltinPolicy() Policy {
 		Conflicts: Conflicts{Proactive: true, Strategy: "merge"},
 		Limits: Limits{
 			MaxRounds:                  3,
+			MaxBotLineRatio:            1.0,
+			BotLineAllowance:           150,
 			MaxCIAttempts:              3,
 			MaxConflictAttempts:        2,
 			MaxTaskFailures:            2,
@@ -515,6 +526,9 @@ func validatePolicy(where string, p Policy) []string {
 	}
 	if p.Conflicts.Strategy != "merge" {
 		add("conflicts.strategy must be merge (rebase/force-push is not supported)")
+	}
+	if p.Limits.MaxBotLineRatio < 0 || p.Limits.BotLineAllowance < 0 {
+		add("limits.max_bot_line_ratio and limits.bot_line_allowance must be >= 0")
 	}
 	if p.Limits.MaxRounds < 1 || p.Limits.MaxTaskFailures < 1 || p.Limits.MaxCIAttempts < 0 || p.Limits.MaxConflictAttempts < 0 {
 		add("limits: max_rounds and max_task_failures must be >= 1, other caps >= 0")
