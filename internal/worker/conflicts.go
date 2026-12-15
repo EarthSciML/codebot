@@ -103,8 +103,8 @@ func (w *Worker) ResolveConflicts(ctx context.Context, repo config.Repo, pr mode
 		for _, f := range out.Files {
 			lines = append(lines, fmt.Sprintf("- %s: %s", f.Path, f.Resolution))
 		}
-		body := fmt.Sprintf("Merge branch '%s' into %s\n\nResolved conflicts:\n%s",
-			pr.BaseRef, pr.HeadRef, strings.Join(lines, "\n"))
+		body := fmt.Sprintf("Merge branch '%s' into %s\n\n%s\n\nResolved conflicts:\n%s",
+			pr.BaseRef, pr.HeadRef, strings.TrimSpace(out.Summary), strings.Join(lines, "\n"))
 		if sha, err = co.wt.FinishMerge(ctx, who, conflicts, body+trailer(pol, taskID)); err != nil {
 			return nil, err
 		}

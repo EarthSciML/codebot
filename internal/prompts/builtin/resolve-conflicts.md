@@ -36,4 +36,4 @@ Rules:
   conflict needs a human decision (then explain in `summary`).
 - `files`: one entry per conflicted file with `path` and `resolution` (one or two sentences).
 - `tests`: what you ran and the result, one line each.
-- `summary`: 1–3 sentences.
+- `summary`: 1–3 sentences. Mention any file you changed that was not in the conflict list, and why.
