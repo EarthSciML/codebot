@@ -43,7 +43,7 @@ defaults:
     max_conflict_attempts: 2
     max_task_failures: 2                      # consecutive codex/task errors at one head
     stuck_on_repeated_ci_signature: true
-    task_timeout: 45m
+    task_timeout: 2h                          # codex wall clock per task (test suites can be slow)
   codex:
     binary: codex
     model: gpt-6.2-sol                        # latest sol model

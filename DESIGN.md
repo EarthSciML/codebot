@@ -116,7 +116,7 @@ All tasks run `codex exec` non-interactively in a worktree checked out at the PR
   poll recomputes. The daemon also checks the head SHA right before pushing.
 * **Commit metadata:** author `ctessum-claude`; trailer `Codebot-Task: <task-id>` so bot
   commits are identifiable.
-* **Timeouts:** per-task wall clock (default 45 min); codex is killed on timeout.
+* **Timeouts:** per-task wall clock (`limits.task_timeout`, default 2 h); codex is killed on timeout.
 * **Build environment:** codex's `TMPDIR` is `<task>/tmp` on project storage (never the
   RAM-backed `/tmp`). Fix tasks may also write `codex.tasks.<kind>.writable_dirs`
   (package caches such as `~/.cargo`, `~/.julia`), which widens what codex can modify.

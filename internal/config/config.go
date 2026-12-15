@@ -233,7 +233,7 @@ func BuiltinPolicy() Policy {
 			MaxConflictAttempts:        2,
 			MaxTaskFailures:            2,
 			StuckOnRepeatedCISignature: true,
-			TaskTimeout:                Duration(45 * time.Minute),
+			TaskTimeout:                Duration(2 * time.Hour),
 		},
 		Codex: Codex{
 			Binary:          "codex",
