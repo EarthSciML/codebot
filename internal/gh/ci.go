@@ -32,7 +32,41 @@ func (c *Client) JobLog(ctx context.Context, owner, name string, jobID int64, n 
 	if resp.StatusCode >= 300 {
 		return "", &APIError{resp.StatusCode, "GET", req.URL.Path, string(body)}
 	}
-	return TailLines(string(body), n), nil
+	return FailureExcerpt(string(body), n), nil
+}
+
+// FailureExcerpt returns about n lines of an Actions log around the failure:
+// ending shortly after the last "##[error]" line (Actions' failure marker),
+// so post-job cleanup noise is left out. Without a marker it returns the
+// last n lines before any "Post job cleanup." section.
+func FailureExcerpt(log string, n int) string {
+	lines := strings.Split(strings.TrimRight(log, "\n"), "\n")
+	cleanup := len(lines)
+	for i, l := range lines {
+		if strings.Contains(l, "Post job cleanup.") {
+			cleanup = i
+			break
+		}
+	}
+	end := cleanup
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.Contains(lines[i], "##[error]") {
+			end = min(len(lines), i+1+10)
+			if cleanup > i {
+				end = min(end, cleanup)
+			}
+			break
+		}
+	}
+	start := max(0, end-n)
+	out := lines[start:end]
+	if start > 0 {
+		out = append([]string{fmt.Sprintf("[… %d earlier lines omitted …]", start)}, out...)
+	}
+	if end < len(lines) {
+		out = append(out, fmt.Sprintf("[… %d later lines omitted …]", len(lines)-end))
+	}
+	return strings.Join(out, "\n")
 }
 
 // TailLines returns the last n lines of s.
