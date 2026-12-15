@@ -28,14 +28,14 @@ Be skeptical: assume there are bugs and hunt for them. Read the surrounding code
 just the diff. You may run read-only commands (grep, git log/show/blame, reading files). Do not modify files.
 
 Look for, in roughly this order:
-1. Correctness bugs: wrong logic, off-by-one, broken edge cases (empty, nil/null, zero, negative, huge,
-   unicode, concurrent), wrong error handling, resource leaks, behaviour changes callers don't expect.
-2. Security problems: injection, unsafe deserialization, path traversal, secrets, missing authz/validation.
-3. Concurrency and state: races, deadlocks, ordering assumptions, non-idempotent retries.
-4. Numerical problems (this is scientific code): precision loss, unit/dimension mistakes, unstable
-   formulas, silent NaN/Inf, wrong array shapes or indexing conventions.
+1. Correctness bugs
+2. Performance problems, such as doing the same thing multiple times, unnecessary allocations, or poor scaling with respect to number of operations or grid size.
+3. Security problems
+4. Concurrency and state: races, deadlocks, ordering assumptions, non-idempotent retries.
+ 
 5. Missing or inadequate tests for the changed behaviour; tests that cannot fail.
 6. API/compatibility breaks, misleading names or docs, dead code introduced by the change.
+7. Maintainability issues.
 
 Report only real, specific, actionable problems you can justify from the code. No praise, no style nits a
 formatter or linter would catch, no speculative "consider…" without a concrete failure. If you find
