@@ -1,0 +1,61 @@
+# codebot
+
+A daemon that watches GitHub repositories and uses [codex](https://github.com/openai/codex) to shepherd
+pull requests. It reviews each new commit adversarially, pushes fixes for review comments, failing CI
+and merge conflicts, and labels the PR `bot approved` once everything is reviewed, resolved and green.
+It never merges. See [DESIGN.md](DESIGN.md) for how it works.
+
+## Install
+
+Requirements: Go ≥ 1.26, git, [`gh`](https://cli.github.com/) and `codex`, both logged in.
+
+```sh
+gh auth login                  # as the bot account (needs write access to the repos)
+codex login
+git clone https://github.com/EarthSciML/codebot && cd codebot
+go build -o bin/codebot ./cmd/codebot
+```
+
+## Configure
+
+Edit `codebot.yaml`: set `data_dir` (not under `/tmp`), `github_user` (the `gh` account) and `repos`.
+All policy (labels, loop limits, codex model and effort, timeouts, …) lives under `defaults:` and can be
+overridden per repo. Check it with:
+
+```sh
+bin/codebot config check
+bin/codebot config show owner/repo     # effective settings for one repo
+```
+
+## Run
+
+```sh
+scripts/start-tmux.sh          # build and start the daemon in tmux window "codebot"
+# or: bin/codebot run
+```
+
+Stop it with Ctrl-C in its window; interrupted tasks are redone on the next start.
+`kill -HUP <pid>` reloads `codebot.yaml`.
+
+Useful commands:
+
+```sh
+bin/codebot status                               # every PR and what it is waiting on
+bin/codebot once -dry-run -pr owner/repo#123     # show the next action without doing it
+bin/codebot once -no-post -pr owner/repo#123     # run codex for that PR but change nothing on GitHub
+```
+
+Logs go to `<data_dir>/logs/codebot.log`; each task's prompt, codex transcript and diff are in
+`<data_dir>/tasks/<id>/`.
+
+## Labels
+
+| Label | Meaning |
+|---|---|
+| `bot reviewing` / `bot fixing` | Codebot is working on the PR or will next |
+| `bot changes requested` | Unresolved findings, failing CI or a merge conflict |
+| `bot waiting for CI` | Only pending checks are left |
+| `bot approved` | Reviewed, all findings resolved, CI green |
+| `bot stuck` | Codebot gave up (see its comment); push a commit or remove the label to retry |
+
+Add `bot skip` to a PR to make codebot ignore it.
