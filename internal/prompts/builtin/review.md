@@ -32,7 +32,6 @@ Look for, in roughly this order:
 2. Performance problems, such as doing the same thing multiple times, unnecessary allocations, or poor scaling with respect to number of operations or grid size.
 3. Security problems
 4. Concurrency and state: races, deadlocks, ordering assumptions, non-idempotent retries.
- 
 5. Missing or inadequate tests for the changed behaviour; tests that cannot fail.
 6. API/compatibility breaks, misleading names or docs, dead code introduced by the change.
 7. Maintainability issues.
@@ -46,7 +45,9 @@ bring new bugs and complexity, so a finding must be worth that cost. Each needs 
 that a real user or model of this project could plausibly hit. Problems that need implausible inputs
 (e.g. tens of thousands of axes, values near integer overflow, gigabyte-scale arrays for a feature not
 meant for them, pathologically nested expressions) are `nit` at most, and omit them if fixing them would
-need substantial new code. Performance findings must matter at sizes this project realistically uses.
+need substantial new code. Performance findings must matter at sizes this project realistically uses,
+which can include arrays with millions of grid cells, but should not include documents with extremely 
+large numbers of operations (unless the documents are poorly written).
 Don't ask for generality the code doesn't need.
 
 {{if .BotCommits -}}
