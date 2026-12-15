@@ -282,7 +282,19 @@ prompts/              review.md, fix-review.md, fix-ci.md, resolve-conflicts.md
 2. ✅ Reconciler with table tests; `once -dry-run` prints the chosen action.
 3. ✅ `review` task end-to-end (`once -no-post` runs codex without posting).
 4. ✅ `fix-review`, `resolve-conflicts`, `fix-ci`.
-5. Labels, stuck handling, graceful shutdown, then `run` loop.
+5. ✅ Labels, stuck handling, graceful shutdown, `run` loop (`scripts/start-tmux.sh`).
+
+## Running
+
+```
+scripts/start-tmux.sh                 # build + start `codebot run` in tmux window "codebot"
+bin/codebot status                    # what every PR is waiting on; recent tasks
+tail -f <data_dir>/logs/codebot.log   # daemon log; per-task prompts/transcripts in <data_dir>/tasks/<id>/
+kill -HUP <pid>                       # reload codebot.yaml (policies, repo list)
+```
+Ctrl-C (or Slurm's SIGTERM) stops it: running codex tasks are killed and recorded as
+aborted; they are redone on the next start. A failed task is retried after
+`limits.retry_backoff`, and after `limits.max_task_failures` failures the PR is stuck.
 
 ## Prerequisites / open items
 

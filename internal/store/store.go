@@ -304,3 +304,16 @@ func (s *Store) RunningTask(repo string, number int) (string, error) {
 	}
 	return kind, err
 }
+
+// LastFailure returns when the most recent task of a kind for a PR finished,
+// if it failed; zero time otherwise.
+func (s *Store) LastFailure(repo string, number int, kind string) (time.Time, error) {
+	var status string
+	var fin int64
+	err := s.db.QueryRow(`SELECT status, finished_at FROM tasks WHERE repo=? AND number=? AND kind=?
+		AND status != ? ORDER BY id DESC LIMIT 1`, repo, number, kind, TaskAborted).Scan(&status, &fin)
+	if errors.Is(err, sql.ErrNoRows) || status != string(TaskFailed) || fin == 0 {
+		return time.Time{}, nil
+	}
+	return time.Unix(fin, 0), err
+}

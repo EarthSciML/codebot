@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ctessum/codebot/internal/config"
+	"github.com/ctessum/codebot/internal/daemon"
 	"github.com/ctessum/codebot/internal/gh"
 	"github.com/ctessum/codebot/internal/gitws"
 	"github.com/ctessum/codebot/internal/model"
@@ -28,12 +30,17 @@ import (
 const usage = `codebot — shepherd GitHub PRs with codex
 
 Usage:
+  codebot run          [-config FILE]
   codebot status       [-config FILE] [-repo owner/name]
   codebot once         [-config FILE] [-dry-run | -no-post] [-pr owner/name#N]
   codebot config check [-config FILE]
   codebot config show  [-config FILE] [owner/name]
 
 The config file defaults to $CODEBOT_CONFIG, then ./codebot.yaml.
+
+run: the daemon. Polls every poll_interval, runs up to max_concurrent_tasks
+codex tasks at once, logs to stderr and <data_dir>/logs/codebot.log.
+SIGHUP reloads the config; SIGINT/SIGTERM stop it (running tasks abort).
 
 once: one reconcile pass. -dry-run prints decisions and runs nothing;
 -no-post runs codex tasks but posts nothing and changes nothing on GitHub.
@@ -49,6 +56,8 @@ func main() {
 
 	var err error
 	switch os.Args[1] {
+	case "run":
+		err = cmdRun(ctx, os.Args[2:])
 	case "status":
 		err = cmdStatus(ctx, os.Args[2:])
 	case "once":
@@ -391,14 +400,9 @@ func cmdOnce(ctx context.Context, args []string) error {
 
 	var w *worker.Worker
 	if !*dry {
-		if n, err := e.st.AbortRunning("aborted: codebot restarted"); err != nil {
+		if w, err = e.newWorker(ctx, newLogger(e.cfg.LogLevel, os.Stderr)); err != nil {
 			return err
-		} else if n > 0 {
-			fmt.Printf("marked %d stale running task(s) aborted\n", n)
 		}
-		ws := gitws.New(e.cfg.DataDir, e.token)
-		ws.PruneAll(ctx)
-		w = &worker.Worker{Cfg: e.cfg, GH: e.client, WS: ws, Store: e.st, Log: newLogger(e.cfg.LogLevel), BotUser: e.cfg.GitHubUser}
 	}
 
 	var failures []string
@@ -464,10 +468,52 @@ func mustLoad(path string) *config.Config {
 	return cfg
 }
 
-func newLogger(level string) *slog.Logger {
+func newLogger(level string, out io.Writer) *slog.Logger {
 	var l slog.Level
 	l.UnmarshalText([]byte(level))
-	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: l}))
+	return slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: l}))
+}
+
+// newWorker does startup cleanup (stale tasks, leftover worktrees) and
+// returns a worker. Requires setupRW.
+func (e *env) newWorker(ctx context.Context, log *slog.Logger) (*worker.Worker, error) {
+	if n, err := e.st.AbortRunning("aborted: codebot restarted"); err != nil {
+		return nil, err
+	} else if n > 0 {
+		log.Info("marked stale running tasks aborted", "count", n)
+	}
+	ws := gitws.New(e.cfg.DataDir, e.token)
+	ws.PruneAll(ctx)
+	return &worker.Worker{Cfg: e.cfg, GH: e.client, WS: ws, Store: e.st, Log: log, BotUser: e.cfg.GitHubUser}, nil
+}
+
+// ---- run ----
+
+func cmdRun(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	cfgPath := configFlag(fs)
+	fs.Parse(args)
+
+	e, err := setupRW(ctx, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer e.close()
+	logDir := filepath.Join(e.cfg.DataDir, "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		return err
+	}
+	lf, err := os.OpenFile(filepath.Join(logDir, "codebot.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer lf.Close()
+	log := newLogger(e.cfg.LogLevel, io.MultiWriter(os.Stderr, lf))
+	w, err := e.newWorker(ctx, log)
+	if err != nil {
+		return err
+	}
+	return daemon.New(e.cfg, w, e.st, e.client, log).Run(ctx)
 }
 
 func printDecision(ev evaluated) {

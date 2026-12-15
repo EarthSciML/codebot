@@ -52,9 +52,13 @@ func (r Run) Args(schemaPath, outPath string) []string {
 		"--output-last-message", outPath,
 		"--json",
 		"--color", "never",
-		// Non-interactive: nobody can approve escalations, so don't ask; a
-		// command the sandbox blocks just fails and codex works around it.
-		"-c", `approval_policy="never"`,
+	}
+	// Nobody is at a terminal to approve escalations: either route them to
+	// codex's automatic reviewer, or don't ask at all (blocked commands fail).
+	if s.Approval == "never" {
+		args = append(args, "-c", `approval_policy="never"`)
+	} else {
+		args = append(args, "-c", `approval_policy="on-request"`, "-c", `approvals_reviewer="auto_review"`)
 	}
 	if s.ReasoningEffort != "" {
 		args = append(args, "-c", "model_reasoning_effort="+s.ReasoningEffort)

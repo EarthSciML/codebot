@@ -128,10 +128,14 @@ type Limits struct {
 	MaxTaskFailures            int      `yaml:"max_task_failures"` // consecutive errors of one task kind at one head
 	StuckOnRepeatedCISignature bool     `yaml:"stuck_on_repeated_ci_signature"`
 	TaskTimeout                Duration `yaml:"task_timeout"`
+	RetryBackoff               Duration `yaml:"retry_backoff"` // wait after a failed task before retrying it
 }
 
 // CodexSettings are the knobs that can be set globally or per task.
 type CodexSettings struct {
+	// Approval is "auto" (escalation requests go to codex's automatic
+	// reviewer) or "never" (no escalations; blocked commands just fail).
+	Approval        string   `yaml:"approval,omitempty"`
 	Model           string   `yaml:"model,omitempty"`
 	ReasoningEffort string   `yaml:"reasoning_effort,omitempty"`
 	Sandbox         string   `yaml:"sandbox,omitempty"`
@@ -144,6 +148,7 @@ type CodexSettings struct {
 
 type Codex struct {
 	Binary          string                   `yaml:"binary"`
+	Approval        string                   `yaml:"approval"`
 	Model           string                   `yaml:"model"`
 	ReasoningEffort string                   `yaml:"reasoning_effort"`
 	ExtraArgs       []string                 `yaml:"extra_args"`
@@ -162,8 +167,11 @@ var TaskKinds = []string{TaskReview, TaskFixReview, TaskFixCI, TaskResolveConfli
 
 // ForTask returns the effective codex settings for a task kind.
 func (c Codex) ForTask(kind string) CodexSettings {
-	out := CodexSettings{Model: c.Model, ReasoningEffort: c.ReasoningEffort, ExtraArgs: c.ExtraArgs}
+	out := CodexSettings{Approval: c.Approval, Model: c.Model, ReasoningEffort: c.ReasoningEffort, ExtraArgs: c.ExtraArgs}
 	t := c.Tasks[kind]
+	if t.Approval != "" {
+		out.Approval = t.Approval
+	}
 	if t.Model != "" {
 		out.Model = t.Model
 	}
@@ -237,9 +245,11 @@ func BuiltinPolicy() Policy {
 			MaxTaskFailures:            2,
 			StuckOnRepeatedCISignature: true,
 			TaskTimeout:                Duration(2 * time.Hour),
+			RetryBackoff:               Duration(10 * time.Minute),
 		},
 		Codex: Codex{
 			Binary:          "codex",
+			Approval:        "auto",
 			Model:           "gpt-6.2-sol",
 			ReasoningEffort: "xhigh",
 			ExtraArgs:       []string{},
@@ -516,6 +526,9 @@ func validatePolicy(where string, p Policy) []string {
 	for _, kind := range TaskKinds {
 		if _, ok := p.Codex.Tasks[kind]; !ok {
 			add("codex.tasks.%s is missing", kind)
+		}
+		if a := p.Codex.ForTask(kind).Approval; !slices.Contains([]string{"auto", "never"}, a) {
+			add("codex approval %q for %s must be auto or never", a, kind)
 		}
 		if e := p.Codex.ForTask(kind).ReasoningEffort; e != "" && !slices.Contains(validEfforts, e) {
 			add("codex reasoning_effort %q for %s is not one of %v", e, kind, validEfforts)
