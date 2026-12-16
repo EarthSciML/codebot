@@ -152,7 +152,7 @@ func (w *Worker) FixCI(ctx context.Context, repo config.Repo, pr model.PR, faile
 		if res.Reran == 0 {
 			return nil, &NeedsHumanError{Reason: "CI failure looks unrelated to the PR and could not be re-run: " + out.Summary}
 		}
-		body := fmt.Sprintf("🤖 Codebot thinks the failing checks are not caused by this PR and re-ran them.\n\n%s\n\n<sub>codebot task %d</sub>",
+		body := fmt.Sprintf("🤖 Codebot thinks the failing checks hit a transient problem (runner, network or flakiness) and re-ran them.\n\n%s\n\n<sub>codebot task %d</sub>",
 			out.Summary, taskID)
 		if err := w.GH.Comment(ctx, repo.Owner, repo.Name, pr.Number, body); err != nil {
 			w.Log.Warn("posting CI comment", "err", err)

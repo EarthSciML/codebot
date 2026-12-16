@@ -116,8 +116,9 @@ All tasks run `codex exec` non-interactively in a worktree checked out at the PR
 * **CI input:** for GitHub Actions, each failing job's log via the REST API (last
   `ci.log_tail_lines` lines, written to `<task>/ci/*.log`); for other providers, the
   check run's title/summary/text and details URL.
-* **CI outcomes:** codex reports `fixed` (codebot commits and pushes), `infrastructure`
-  (not the PR's fault: codebot re-runs the failed jobs and comments), or `needs_human`
+* **CI outcomes:** codex fixes every failing check, including failures the PR didn't cause
+  (e.g. a base branch broken by a new dependency release). It reports `fixed` (codebot commits and pushes), `infrastructure`
+  (transient: runner, network, unexplained flakiness; codebot re-runs the failed jobs and comments), or `needs_human`
   (PR marked stuck with codex's explanation). Any code change is pushed regardless.
 * **Conflicts:** codebot runs `git merge --no-ff` of the base; a clean merge is pushed
   directly, otherwise codex resolves the listed files (codebot verifies no conflict
