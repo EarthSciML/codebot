@@ -94,6 +94,9 @@ func TestFollowUpHelpers(t *testing.T) {
 	if r := threadReply("deferred", "Tracked separately.", "", "#42", config.Repo{Policy: pol}, 3); !strings.HasPrefix(r, "📝 Moved to follow-up issue #42.") {
 		t.Errorf("deferred reply: %s", r)
 	}
+	if r := threadReply("accepted", "OK.", "", "", config.Repo{Policy: pol}, 3); !strings.HasPrefix(r, "👍 Leaving the code as is") {
+		t.Errorf("accepted reply: %s", r)
+	}
 	if r := threadReply("needs_human", "Options: A or B.", "", "", config.Repo{Policy: pol}, 3); !strings.Contains(r, "**To answer:** reply in this thread") {
 		t.Errorf("needs_human reply lacks instructions: %s", r)
 	}

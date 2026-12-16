@@ -64,5 +64,5 @@ Add `bot skip` to a PR to make codebot ignore it.
 
 When codebot needs a maintainer's decision it asks in the review thread and marks the PR stuck.
 Reply in the thread (with write access) and codebot picks the answer up by itself: it makes the
-change you choose, or opens a follow-up issue if you ask for one. Resolving the thread accepts the
-code as is. Replies from people without write access are ignored.
+change you choose, or opens a follow-up issue if you ask for one. Replying "leave as is" (or
+resolving the thread) accepts the code as is. Replies from people without write access are ignored.

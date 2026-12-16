@@ -48,6 +48,9 @@ For each thread:
    `follow_up_issue`. Codebot opens the issue, links it in the thread and resolves the thread. If a
    maintainer asked for something else codebot can't do (for example opening a new PR), mark it
    `needs_human` and say so.
+8. If a maintainer in the thread has said to keep the code as it is (e.g. "leave as is", "won't
+   fix", "that's fine"), change nothing for it and mark it `accepted`, with a one-line reply
+   acknowledging the decision. Codebot resolves the thread.
 {{if ge .LineBudget 0}}
 Line budget: codebot's changes to this PR are capped relative to the human author's. You may add at
 most **{{.LineBudget}}** more lines in total (tests included). Prioritize the most important threads and
@@ -78,7 +81,7 @@ Rules:
 ## Output
 
 - `threads`: one entry per thread above, with `thread_id`, `status` (`fixed`, `declined`, `needs_human`,
-  or `deferred`), and `reply`: a short markdown reply for the thread saying what you changed (file and
+  `deferred`, or `accepted`), and `reply`: a short markdown reply for the thread saying what you changed (file and
   function) or why you did not.
 - `follow_up_issue`: for `deferred` only, a `title` (≤ 80 chars) and markdown `body` for the issue. Write
   the body for someone who hasn't seen this PR: the problem and where it is (file and function), a

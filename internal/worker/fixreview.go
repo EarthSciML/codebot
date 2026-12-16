@@ -41,7 +41,7 @@ func fixSchema() map[string]any {
 				"required": []string{"thread_id", "status", "reply", "follow_up_issue"},
 				"properties": map[string]any{
 					"thread_id": str,
-					"status":    map[string]any{"type": "string", "enum": []string{"fixed", "declined", "needs_human", "deferred"}},
+					"status":    map[string]any{"type": "string", "enum": []string{"fixed", "declined", "needs_human", "deferred", "accepted"}},
 					"reply":     str,
 					"follow_up_issue": map[string]any{
 						"type": "object", "additionalProperties": false,
@@ -153,12 +153,17 @@ func (w *Worker) FixReview(ctx context.Context, repo config.Repo, pr model.PR, t
 			out.Threads[i].Status = "needs_human"
 			t = out.Threads[i]
 		}
+		// Only a maintainer can accept code as is; otherwise it's a plain decline.
+		if t.Status == "accepted" && requester(pol, w.BotUser, byID[t.ThreadID]) == "" {
+			out.Threads[i].Status = "declined"
+			t = out.Threads[i]
+		}
 		switch {
 		case !valid[t.ThreadID]:
 		case t.Status == "deferred":
 		case t.Status == "fixed":
 			res.Fixed++
-		case t.Status == "declined":
+		case t.Status == "declined", t.Status == "accepted":
 			res.Declined++
 		default:
 			res.NeedHuman++
@@ -186,6 +191,9 @@ func (w *Worker) FixReview(ctx context.Context, repo config.Repo, pr model.PR, t
 			continue
 		}
 		status := store.ThreadStatus(t.Status)
+		if t.Status == "accepted" {
+			status = store.ThreadDeclined // kept as is, and resolved below
+		}
 		issueRef := ""
 		if status == store.ThreadDeferred {
 			th := byID[t.ThreadID]
@@ -206,7 +214,7 @@ func (w *Worker) FixReview(ctx context.Context, repo config.Repo, pr model.PR, t
 				w.Log.Warn("replying to thread", "thread", t.ThreadID, "err", err)
 			}
 		}
-		if (status == store.ThreadFixed && pol.Comments.ResolveFixedThreads) || status == store.ThreadDeferred {
+		if (status == store.ThreadFixed && pol.Comments.ResolveFixedThreads) || status == store.ThreadDeferred || t.Status == "accepted" {
 			if err := w.GH.ResolveThread(ctx, t.ThreadID); err != nil {
 				w.Log.Warn("resolving thread", "thread", t.ThreadID, "err", err)
 			}
@@ -255,11 +263,13 @@ func threadReply(status, reply, sha, issueRef string, repo config.Repo, taskID i
 		}
 	case "declined":
 		head = "🙅 Not changed."
+	case "accepted":
+		head = "👍 Leaving the code as is, as decided."
 	default:
 		head = "🙋 Needs a maintainer's decision."
 		reply = strings.TrimSpace(reply) + "\n\n**To answer:** reply in this thread. Codebot picks up replies from " +
 			"maintainers automatically: it will make the code change you choose in this PR, or, if you ask, open a " +
-			"follow-up issue for it and resolve this thread. To leave the code as is, just resolve the thread."
+			"follow-up issue for it and resolve this thread. To leave the code as is, say so or just resolve the thread."
 	}
 	return fmt.Sprintf("%s\n\n%s\n\n<sub>🤖 codebot task %d</sub>", head, strings.TrimSpace(reply), taskID)
 }
