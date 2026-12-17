@@ -26,9 +26,57 @@ type PRState struct {
 	CIAttempts       int    // fix-ci tasks run since the last human push
 	ConflictAttempts int    // resolve-conflicts tasks since the last human push
 	LastCISignature  string // signature of the last CI failure we tried to fix
-	StuckReason      string // non-empty while the PR is stuck
-	StuckHead        string // head SHA when it became stuck
-	UpdatedAt        time.Time
+	// Stuck reasons, one per track; non-empty while that track is stuck.
+	StuckReason          string // review track (reviews and review-thread fixes)
+	StuckHead            string // head SHA when the review track became stuck
+	StuckCIReason        string // CI-fix track
+	StuckConflictsReason string // merge-conflict track
+	UpdatedAt            time.Time
+}
+
+// Track is a kind of work codebot can be stuck on independently.
+type Track string
+
+const (
+	TrackReview    Track = "review"
+	TrackCI        Track = "ci"
+	TrackConflicts Track = "conflicts"
+)
+
+// Tracks lists every track.
+var Tracks = []Track{TrackReview, TrackCI, TrackConflicts}
+
+// Stuck returns the stuck reason of a track ("" if not stuck).
+func (st PRState) Stuck(t Track) string {
+	switch t {
+	case TrackCI:
+		return st.StuckCIReason
+	case TrackConflicts:
+		return st.StuckConflictsReason
+	}
+	return st.StuckReason
+}
+
+// SetStuck sets (or, with "", clears) a track's stuck reason and resets
+// that track's budget when clearing.
+func (st *PRState) SetStuck(t Track, reason, head string) {
+	switch t {
+	case TrackCI:
+		st.StuckCIReason = reason
+		if reason == "" {
+			st.CIAttempts, st.LastCISignature = 0, ""
+		}
+	case TrackConflicts:
+		st.StuckConflictsReason = reason
+		if reason == "" {
+			st.ConflictAttempts = 0
+		}
+	default:
+		st.StuckReason, st.StuckHead = reason, head
+		if reason == "" {
+			st.Rounds, st.StuckHead = 0, ""
+		}
+	}
 }
 
 // ThreadStatus is how codebot last handled a review thread.
@@ -122,10 +170,16 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
 	// Migrations for columns added after the first release.
-	if _, err := db.Exec(`ALTER TABLE prs ADD COLUMN failures_reset_at INTEGER NOT NULL DEFAULT 0`); err != nil &&
-		!strings.Contains(err.Error(), "duplicate column") {
-		db.Close()
-		return nil, fmt.Errorf("migrating schema: %w", err)
+	for _, col := range []string{
+		`failures_reset_at INTEGER NOT NULL DEFAULT 0`,
+		`stuck_ci_reason TEXT NOT NULL DEFAULT ''`,
+		`stuck_conflicts_reason TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err := db.Exec(`ALTER TABLE prs ADD COLUMN ` + col); err != nil &&
+			!strings.Contains(err.Error(), "duplicate column") {
+			db.Close()
+			return nil, fmt.Errorf("migrating schema: %w", err)
+		}
 	}
 	return &Store{db: db}, nil
 }
@@ -157,10 +211,12 @@ func (s *Store) PR(repo string, number int) (PRState, error) {
 	}
 	var upd int64
 	err := s.db.QueryRow(`SELECT last_seen_head, last_reviewed_sha, approved_sha, rounds, ci_attempts,
-		conflict_attempts, last_ci_signature, stuck_reason, stuck_head, updated_at
+		conflict_attempts, last_ci_signature, stuck_reason, stuck_head, stuck_ci_reason,
+		stuck_conflicts_reason, updated_at
 		FROM prs WHERE repo=? AND number=?`, repo, number).Scan(
 		&st.LastSeenHead, &st.LastReviewedSHA, &st.ApprovedSHA, &st.Rounds, &st.CIAttempts,
-		&st.ConflictAttempts, &st.LastCISignature, &st.StuckReason, &st.StuckHead, &upd)
+		&st.ConflictAttempts, &st.LastCISignature, &st.StuckReason, &st.StuckHead, &st.StuckCIReason,
+		&st.StuckConflictsReason, &upd)
 	if errors.Is(err, sql.ErrNoRows) {
 		return st, nil
 	}
@@ -173,15 +229,19 @@ func (s *Store) PR(repo string, number int) (PRState, error) {
 // SavePR upserts a PR's state.
 func (s *Store) SavePR(st PRState) error {
 	_, err := s.db.Exec(`INSERT INTO prs (repo, number, last_seen_head, last_reviewed_sha, approved_sha,
-		rounds, ci_attempts, conflict_attempts, last_ci_signature, stuck_reason, stuck_head, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+		rounds, ci_attempts, conflict_attempts, last_ci_signature, stuck_reason, stuck_head,
+		stuck_ci_reason, stuck_conflicts_reason, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT (repo, number) DO UPDATE SET
 		last_seen_head=excluded.last_seen_head, last_reviewed_sha=excluded.last_reviewed_sha,
 		approved_sha=excluded.approved_sha, rounds=excluded.rounds, ci_attempts=excluded.ci_attempts,
 		conflict_attempts=excluded.conflict_attempts, last_ci_signature=excluded.last_ci_signature,
-		stuck_reason=excluded.stuck_reason, stuck_head=excluded.stuck_head, updated_at=excluded.updated_at`,
+		stuck_reason=excluded.stuck_reason, stuck_head=excluded.stuck_head,
+		stuck_ci_reason=excluded.stuck_ci_reason, stuck_conflicts_reason=excluded.stuck_conflicts_reason,
+		updated_at=excluded.updated_at`,
 		st.Repo, st.Number, st.LastSeenHead, st.LastReviewedSHA, st.ApprovedSHA, st.Rounds, st.CIAttempts,
-		st.ConflictAttempts, st.LastCISignature, st.StuckReason, st.StuckHead, time.Now().Unix())
+		st.ConflictAttempts, st.LastCISignature, st.StuckReason, st.StuckHead, st.StuckCIReason,
+		st.StuckConflictsReason, time.Now().Unix())
 	return err
 }
 

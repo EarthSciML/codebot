@@ -28,7 +28,8 @@ defaults:
     mode: incremental                         # incremental | full
     blocking_severities: [blocking, important, nit]   # first-round findings: all block approval
     later_round_blocking_severities: [blocking]       # rounds 2+: others are advisory only
-    stop_on_fix_regression: true              # stuck if a review judges codebot's own fixes a net regression
+    # Each review after the first also judges whether the review process is converging toward
+    # production-ready code with a reasonable number of added lines; if not, the review is stuck.
     post_event_with_findings: REQUEST_CHANGES  # or COMMENT
     max_inline_comments: 50
   ci:
@@ -50,9 +51,9 @@ defaults:
     logs_per_workflow: 3                      # full logs of the slowest jobs given to codex
     max_workflows_per_check: 2                # slowest first; the rest wait for later checks
   limits:
-    max_rounds: 6                             # review -> fix cycles per PR
-    max_bot_line_ratio: 1.0                   # stuck before a fix-review once codebot's added lines
-    bot_line_allowance: 150                   #   exceed ratio × human-added lines + allowance (0 ratio = off)
+    max_rounds: 0                             # optional backstop on review -> fix cycles (0 = none; the reviewer decides)
+    max_bot_line_ratio: 0                     # optional growth cap: stuck once codebot's added lines exceed
+    bot_line_allowance: 150                   #   ratio × human-added lines + allowance (0 ratio = off)
     max_ci_attempts: 3
     max_conflict_attempts: 2
     max_task_failures: 2                      # consecutive codex/task errors at one head
@@ -81,7 +82,10 @@ defaults:
     reviewing: "bot reviewing"
     fixing:    "bot fixing"
     approved:  "bot approved"
-    stuck:     "bot stuck"
+    # Stuck labels: each stops only its own kind of work; the others carry on.
+    stuck_review:    "bot review stuck"       # reviews and review-thread fixes
+    stuck_ci:        "bot CI stuck"           # CI fixes (cleared automatically once checks pass)
+    stuck_conflicts: "bot conflicts stuck"    # merge-conflict fixes (cleared once the conflict is gone)
     create_missing: true
   commit:
     author_name: ""                           # empty = github_user

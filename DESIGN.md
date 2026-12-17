@@ -28,7 +28,7 @@ this table is hardcoded; the table lists the *default* values.
 | Blocking | **Every** finding must be fixed/resolved before approval |
 | Conflicts | Proactively detected; resolved by merging base in; never force-push; abort on race |
 | Concurrency | Configurable, default 4 codex tasks; at most 1 per PR |
-| Give-up | `bot stuck` label + explanatory PR comment |
+| Give-up | per-track stuck label (`bot review stuck`, `bot CI stuck`, `bot conflicts stuck`) + explanatory PR comment |
 
 ## Architecture
 
@@ -59,7 +59,7 @@ this table is hardcoded; the table lists the *default* values.
 Evaluated top to bottom each poll; first match wins. Nothing is scheduled for a PR that
 already has a task running.
 
-1. **Ineligible** (closed, fork not allowlisted, `bot stuck` present, or draft when
+1. **Ineligible** (closed, fork not allowlisted, or draft when
    `process_drafts: false`) → skip.
 2. **Head changed since `bot approved` was added** → remove `bot approved`.
 3. **Merge conflict** (`mergeable == CONFLICTING`) → `resolve-conflicts` task.
@@ -77,7 +77,7 @@ the bot is about to work on always shows it. `bot waiting for CI` is on when pen
 checks are all that stand between the PR and approval.
 `bot changes requested` is on whenever the PR has known outstanding work (unresolved
 actionable threads, failing checks, or a conflict), whatever step is running, so a PR
-waiting between tasks still shows its status. `bot approved` and `bot stuck` are the
+waiting between tasks still shows its status. `bot approved` and the stuck labels are the
 terminal states; both clear `bot changes requested`. The two status labels
 (`changes_requested`, `waiting_for_ci`) are optional: an empty name disables them.
 
@@ -151,45 +151,53 @@ anything, codebot pushes a branch and opens a PR, which it then reviews like any
 uses no task slot; each `ci-speed` task takes one. The window counts as checked once all its tasks
 have run, so a restart mid-way rescans it. Task records use PR number 0.
 
-## Loop guards → `bot stuck`
+## Loop guards → stuck labels
 
-* `max_rounds` (default 3) review→fix cycles per PR.
-* `review.later_round_blocking_severities`: findings from review rounds after the first
-  (round = fix-review rounds since the last human push + 1, stored in each finding as
-  `<!-- codebot:round=N -->`) block only if their severity is listed; the rest are posted as
-  advisory, and a review with only advisory findings is a COMMENT. Keeps later rounds from
-  chasing ever-smaller findings, often in the bot's own fixes, up to the round cap.
-* Growth cap: before a fix-review, if codebot's commits have added more than
-  `max_bot_line_ratio` × human-added lines + `bot_line_allowance` (defaults 1.0 and 150;
-  merges excluded), stuck. The fix prompt also gets the remaining budget.
-* `review.stop_on_fix_regression` (default true): an incremental review that covers codebot's
-  own fix commits also returns a `fix_assessment` verdict (improvement / mixed / regression),
-  shown in the review body; "regression" marks the PR stuck with a suggestion to revert.
+Being stuck is tracked separately for three kinds of work, each with its own label. A stuck
+track stops only its own work; codebot keeps fixing the others (but never approves while any
+track is stuck).
+
+| Track | Label | Covers | Unstuck by |
+|---|---|---|---|
+| review | `bot review stuck` | reviews, review-thread fixes | human push, label removed, a maintainer answering the thread codebot asked about |
+| CI | `bot CI stuck` | fix-ci | human push, label removed, all checks green |
+| conflicts | `bot conflicts stuck` | resolve-conflicts | human push, label removed, PR mergeable again |
+
+On stuck: add the track's label, post a comment saying why and how to restart, save the reason
+(`prs.stuck_reason` / `stuck_ci_reason` / `stuck_conflicts_reason`). A human can also add a
+stuck label to stop that kind of work.
+
+**Review track.**
+* Convergence: every review after the first since the last human push (round ≥ 2) returns a
+  `convergence` verdict. The reviewer gets codebot's earlier findings on the PR (round,
+  severity, title, outcome) and the PR-wide lines added by codebot vs humans, and judges
+  whether the review process seems to be converging toward production-ready code with a
+  reasonable number of lines added. `not_converging` marks the review stuck, with the
+  explanation. This replaces fixed round and line limits.
+* `limits.max_rounds` (default 0 = off) and the growth cap `limits.max_bot_line_ratio`
+  (default 0 = off) remain as optional backstops.
+* `review.later_round_blocking_severities`: findings from rounds after the first (stored in
+  each finding as `<!-- codebot:round=N -->`) block only if their severity is listed; the rest
+  are advisory.
+* The review also returns a `fix_assessment` of codebot's own fix commits (improvement / mixed /
+  regression), shown in the review body as context; it no longer stops the PR by itself.
 * Prompts push fixes to be minimal: decline findings that need implausible inputs, mark
   `needs_human` when the smallest fix is substantial, and self-review the diff for regressions.
-  The reviewer is told to calibrate severity to realistic use. (Motivation: on the first 12 PRs,
-  later-round findings were mostly regressions in codebot's own fixes.)
-* Maintainer answers: when a thread codebot declined or flagged `needs_human` gets a reply
-  from someone in `comments.act_on_author_associations`, or is resolved, codebot unsticks the PR
-  (removing the label itself) and runs fix-review with the reply in context. Replies from anyone
-  else never reopen a thread. If the reply asks to defer to an issue, codex returns status
-  `deferred` with an issue title and body; codebot (not codex, which has no credentials) opens
-  the issue, links it in the thread and resolves the thread. Codebot checks that a maintainer
-  took part in the thread before opening an issue.
-* Removing `bot stuck` (like a human push) resets the round/CI/conflict budgets, forgets
-  thread decisions, and makes earlier task failures stop counting toward `max_task_failures`.
-* `max_task_failures` (default 2) consecutive errors of the same task kind at the same head.
-* `max_ci_attempts` (default 3) per PR; also stuck immediately if the same failing check
-  fails with the same error signature after a fix attempt.
-* `needs_human` from codex, repeated task errors, or a declined finding that is still
-  unresolved after the next round.
+* Threads codebot declined or flagged `needs_human` stay unresolved and mark the review stuck.
+  Maintainer answers: when such a thread gets a reply from someone in
+  `comments.act_on_author_associations`, or is resolved, codebot unsticks the review and runs
+  fix-review with the reply in context. Codex can then fix it, mark it `accepted` (keep as is:
+  codebot resolves the thread) or `deferred` (codebot opens a follow-up issue and resolves the
+  thread). Both require a maintainer in the thread.
 
-On stuck: add `bot stuck`, post a comment listing what is unresolved and why, then stop acting
-on the PR. **Unsticking:** a human removes the label, or pushes a new commit (round
-counters reset).
+**CI track.** `max_ci_attempts` (default 3) per PR; also stuck if the same checks fail again
+after a fix attempt (`stuck_on_repeated_ci_signature`), or codex says `needs_human`.
 
-Because *every* finding blocks approval, a finding codex `declined` stays unresolved and
-counts toward stuck. A human can resolve that thread to overrule the bot.
+**Conflicts track.** `max_conflict_attempts` (default 2), or codex says the conflict needs a human.
+
+**All tracks.** `max_task_failures` (default 2) consecutive errors of a task kind at the same
+head stick that task's track. Unsticking resets the track's budget; a human push resets all of
+them, forgets thread decisions, and makes earlier task failures stop counting.
 
 ## Safety
 
@@ -263,7 +271,7 @@ defaults:
     proactive: true
     strategy: merge                           # merge only; no rebase/force-push
   limits:
-    max_rounds: 3                             # review→fix cycles
+    max_rounds: 0                             # optional backstop on review→fix cycles
     max_ci_attempts: 3
     stuck_on_repeated_ci_signature: true
     task_timeout: 45m
@@ -282,7 +290,9 @@ defaults:
     reviewing: "bot reviewing"
     fixing:    "bot fixing"
     approved:  "bot approved"
-    stuck:     "bot stuck"
+    stuck_review:    "bot review stuck"
+    stuck_ci:        "bot CI stuck"
+    stuck_conflicts: "bot conflicts stuck"
     create_missing: true                      # create labels in the repo if absent
   commit:
     author_name: ctessum-claude

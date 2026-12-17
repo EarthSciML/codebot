@@ -58,11 +58,18 @@ Logs go to `<data_dir>/logs/codebot.log`; each task's prompt, codex transcript a
 | `bot changes requested` | Unresolved findings, failing CI or a merge conflict |
 | `bot waiting for CI` | Only pending checks are left |
 | `bot approved` | Reviewed, all findings resolved, CI green |
-| `bot stuck` | Codebot gave up (see its comment); push a commit or remove the label to retry |
+| `bot review stuck` | Codebot stopped reviewing and fixing review threads (see its comment) |
+| `bot CI stuck` | Codebot stopped fixing CI; clears itself once checks pass |
+| `bot conflicts stuck` | Codebot stopped resolving merge conflicts; clears itself once the conflict is gone |
+
+Each stuck label stops only its own kind of work; codebot keeps working on the rest. Push a commit
+or remove the label to retry. Every review after the first judges whether the review process is
+converging toward production-ready code with a reasonable number of added lines; if not, the review
+is stuck.
 
 Add `bot skip` to a PR to make codebot ignore it.
 
-When codebot needs a maintainer's decision it asks in the review thread and marks the PR stuck.
+When codebot needs a maintainer's decision it asks in the review thread and marks the review stuck.
 Reply in the thread (with write access) and codebot picks the answer up by itself: it makes the
 change you choose, or opens a follow-up issue if you ask for one. Replying "leave as is" (or
 resolving the thread) accepts the code as is. Replies from people without write access are ignored.

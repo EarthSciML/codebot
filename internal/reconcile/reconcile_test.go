@@ -125,7 +125,7 @@ func TestDecide(t *testing.T) {
 		{name: "conflict cap", in: input(func(in *Input) {
 			in.PR.Mergeable = model.Conflicting
 			in.State.ConflictAttempts = 2
-		}), want: ActMarkStuck, addLabel: []string{"bot stuck"}},
+		}), want: ActMarkStuck, addLabel: []string{"bot conflicts stuck"}},
 		{name: "conflict, read-only repo", in: input(func(in *Input) {
 			in.PR.Mergeable = model.Conflicting
 			in.Perm = model.PermRead
@@ -156,10 +156,15 @@ func TestDecide(t *testing.T) {
 		{name: "drive-by contributor thread ignored", in: input(func(in *Input) {
 			in.PR.Threads = []model.Thread{humanThread("H1", "CONTRIBUTOR")}
 		}), want: ActApprove},
-		{name: "round cap", in: input(func(in *Input) {
+		{name: "no round cap by default", in: input(func(in *Input) {
+			in.PR.Threads = []model.Thread{botFinding("T1", "blocking")}
+			in.State.Rounds = 30
+		}), want: ActFixReview},
+		{name: "optional round cap", in: input(func(in *Input) {
 			in.PR.Threads = []model.Thread{botFinding("T1", "blocking")}
 			in.State.Rounds = 3
-		}), want: ActMarkStuck, reason: "after 3 fix round"},
+			in.Policy.Limits.MaxRounds = 3
+		}), want: ActMarkStuck, reason: "after 3 fix round", addLabel: []string{"bot review stuck"}},
 		{name: "declined thread blocks -> stuck", in: input(func(in *Input) {
 			th := humanThread("H1", "OWNER")
 			th.Comments = append(th.Comments, model.Comment{Author: bot, Body: "I disagree because…"})
@@ -236,7 +241,7 @@ func TestDecide(t *testing.T) {
 
 		// stuck / running
 		{name: "stuck label present", in: input(func(in *Input) {
-			in.PR.Labels = []string{"bot stuck", "bot approved"}
+			in.PR.Labels = []string{"bot review stuck", "bot approved"}
 			in.State.StuckReason = "cap"
 		}), want: ActStuck, rmLabel: []string{"bot approved"}},
 		{name: "stuck label removed by human -> unstick", in: input(func(in *Input) {
@@ -278,6 +283,7 @@ func TestDecide(t *testing.T) {
 		{name: "stuck clears changes-requested", in: input(func(in *Input) {
 			in.PR.Threads = []model.Thread{botFinding("T1", "blocking")}
 			in.State.Rounds = 3
+			in.Policy.Limits.MaxRounds = 3
 			in.PR.Labels = []string{"bot changes requested"}
 		}), want: ActMarkStuck, rmLabel: []string{"bot changes requested"}},
 	}
@@ -431,23 +437,23 @@ func TestMaintainerAnswers(t *testing.T) {
 	stuckOn := func(th model.Thread, status store.ThreadStatus) func(*Input) {
 		return func(in *Input) {
 			in.PR.Threads = []model.Thread{th}
-			in.PR.Labels = []string{"bot stuck"}
+			in.PR.Labels = []string{"bot review stuck"}
 			in.State.StuckReason, in.State.Rounds = "1 unresolved thread(s) the bot declined or flagged for a human", 4
 			in.Threads = map[string]store.ThreadRecord{th.ID: {ThreadID: th.ID, Status: status}}
 		}
 	}
 	t.Run("maintainer reply unsticks and fixes", func(t *testing.T) {
 		d := Decide(input(stuckOn(reply(botFinding("a", "blocking"), "MEMBER"), store.ThreadNeedsHuman)))
-		if d.Action != ActFixReview || !d.Unstuck || !d.ClearThreads || d.State.StuckReason != "" || d.State.Rounds != 0 {
+		if d.Action != ActFixReview || !slices.Contains(d.Unstuck, store.TrackReview) || !d.ClearThreads || d.State.StuckReason != "" || d.State.Rounds != 0 {
 			t.Fatalf("got %s unstuck=%v clear=%v state=%+v", d.Action, d.Unstuck, d.ClearThreads, d.State)
 		}
-		if !slices.Contains(d.Labels.Remove, "bot stuck") {
+		if !slices.Contains(d.Labels.Remove, "bot review stuck") {
 			t.Errorf("stuck label not removed: %+v", d.Labels)
 		}
 	})
 	t.Run("outsider reply does nothing", func(t *testing.T) {
 		d := Decide(input(stuckOn(reply(botFinding("a", "blocking"), "NONE"), store.ThreadNeedsHuman)))
-		if d.Action != ActStuck || d.Unstuck {
+		if d.Action != ActStuck || len(d.Unstuck) > 0 {
 			t.Fatalf("got %s unstuck=%v", d.Action, d.Unstuck)
 		}
 	})
@@ -455,7 +461,7 @@ func TestMaintainerAnswers(t *testing.T) {
 		th := botFinding("a", "blocking")
 		th.IsResolved = true
 		d := Decide(input(stuckOn(th, store.ThreadDeclined)))
-		if !d.Unstuck || d.Action != ActApprove {
+		if !slices.Contains(d.Unstuck, store.TrackReview) || d.Action != ActApprove {
 			t.Fatalf("got %s unstuck=%v", d.Action, d.Unstuck)
 		}
 	})
@@ -469,4 +475,102 @@ func TestMaintainerAnswers(t *testing.T) {
 			t.Fatalf("outsider reply reopened the thread: %s", d.Action)
 		}
 	})
+}
+
+func TestIndependentStuckTracks(t *testing.T) {
+	failing := []model.Check{{Name: "test", State: model.CheckFailure}}
+	reviewStuck := func(in *Input) {
+		in.PR.Labels = append(in.PR.Labels, "bot review stuck")
+		in.State.StuckReason = "not converging"
+		in.PR.Threads = []model.Thread{botFinding("T1", "blocking")}
+	}
+	cases := []struct {
+		name   string
+		in     Input
+		want   Action
+		add    []string
+		remove []string
+		check  func(*testing.T, Decision)
+	}{
+		{name: "review stuck still fixes CI", in: input(reviewStuck, func(in *Input) { in.PR.Checks = failing }),
+			want: ActFixCI},
+		{name: "review stuck still resolves conflicts", in: input(reviewStuck, func(in *Input) { in.PR.Mergeable = model.Conflicting }),
+			want: ActResolveConflicts},
+		{name: "review stuck skips new commits' review", in: input(reviewStuck, func(in *Input) {
+			in.PR.Head = model.Commit{OID: "new", Message: "fix ci\n\nCodebot-Task: 9"}
+		}), want: ActStuck},
+		{name: "review stuck never approves", in: input(reviewStuck), want: ActStuck,
+			check: func(t *testing.T, d Decision) {
+				if slices.Contains(d.Labels.Add, "bot approved") || slices.Contains(d.Labels.Remove, "bot review stuck") {
+					t.Errorf("labels %+v", d.Labels)
+				}
+			}},
+		{name: "CI stuck still fixes review threads", in: input(func(in *Input) {
+			in.PR.Labels = []string{"bot CI stuck"}
+			in.State.StuckCIReason = "same checks"
+			in.PR.Checks = failing
+			in.PR.Threads = []model.Thread{botFinding("T1", "blocking")}
+		}), want: ActFixReview},
+		{name: "CI stuck clears when checks pass", in: input(func(in *Input) {
+			in.PR.Labels = []string{"bot CI stuck"}
+			in.State.StuckCIReason, in.State.CIAttempts = "same checks", 3
+		}), want: ActApprove, remove: []string{"bot CI stuck"}, check: func(t *testing.T, d Decision) {
+			if d.State.StuckCIReason != "" || d.State.CIAttempts != 0 {
+				t.Errorf("state %+v", d.State)
+			}
+		}},
+		{name: "CI stuck stays while checks pending", in: input(func(in *Input) {
+			in.PR.Labels = []string{"bot CI stuck"}
+			in.State.StuckCIReason = "same checks"
+			in.PR.Checks = []model.Check{{Name: "test", State: model.CheckPending}}
+		}), want: ActWait, check: func(t *testing.T, d Decision) {
+			if d.WaitingForCI || slices.Contains(d.Labels.Remove, "bot CI stuck") {
+				t.Errorf("waiting=%v labels=%+v", d.WaitingForCI, d.Labels)
+			}
+		}},
+		{name: "conflicts stuck still fixes CI", in: input(func(in *Input) {
+			in.PR.Labels = []string{"bot conflicts stuck"}
+			in.State.StuckConflictsReason = "persists"
+			in.PR.Mergeable = model.Conflicting
+			in.PR.Checks = failing
+		}), want: ActFixCI},
+		{name: "conflicts stuck clears when mergeable", in: input(func(in *Input) {
+			in.PR.Labels = []string{"bot conflicts stuck"}
+			in.State.StuckConflictsReason, in.State.ConflictAttempts = "persists", 2
+		}), want: ActApprove, remove: []string{"bot conflicts stuck"}},
+		{name: "marking CI stuck adds only the CI label", in: input(func(in *Input) {
+			in.PR.Checks = failing
+			in.State.LastCISignature, in.State.CIAttempts = "test", 1
+		}), want: ActMarkStuck, add: []string{"bot CI stuck"}, check: func(t *testing.T, d Decision) {
+			if d.StuckTrack != store.TrackCI || d.State.StuckCIReason == "" || d.State.StuckReason != "" {
+				t.Errorf("track %s state %+v", d.StuckTrack, d.State)
+			}
+		}},
+		{name: "human push clears every track", in: input(func(in *Input) {
+			in.PR.Labels = []string{"bot CI stuck", "bot review stuck"}
+			in.State.StuckReason, in.State.StuckCIReason = "x", "y"
+			in.PR.Head = model.Commit{OID: "new", Message: "human"}
+		}), want: ActReview, remove: []string{"bot CI stuck", "bot review stuck"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := Decide(c.in)
+			if d.Action != c.want {
+				t.Fatalf("action = %s (%s), want %s", d.Action, d.Reason, c.want)
+			}
+			for _, l := range c.add {
+				if !slices.Contains(d.Labels.Add, l) {
+					t.Errorf("labels.add %v missing %q", d.Labels.Add, l)
+				}
+			}
+			for _, l := range c.remove {
+				if !slices.Contains(d.Labels.Remove, l) {
+					t.Errorf("labels.remove %v missing %q", d.Labels.Remove, l)
+				}
+			}
+			if c.check != nil {
+				c.check(t, d)
+			}
+		})
+	}
 }

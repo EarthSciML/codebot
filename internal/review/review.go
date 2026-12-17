@@ -28,11 +28,20 @@ type FixAssessment struct {
 	Explanation string `json:"explanation"`
 }
 
+// Convergence is the reviewer's judgment, in reviews after the first,
+// whether the review→fix process is heading toward production-ready code
+// with a reasonable number of added lines. not_converging stops the review.
+type Convergence struct {
+	Verdict     string `json:"verdict"` // not_applicable | converging | not_converging
+	Explanation string `json:"explanation"`
+}
+
 // Output is codex's final message for a review task.
 type Output struct {
 	Summary       string        `json:"summary"`
 	Findings      []Finding     `json:"findings"`
 	FixAssessment FixAssessment `json:"fix_assessment"`
+	Convergence   Convergence   `json:"convergence"`
 }
 
 // Schema is the JSON schema given to codex --output-schema.
@@ -42,7 +51,7 @@ func Schema() map[string]any {
 	return map[string]any{
 		"type":                 "object",
 		"additionalProperties": false,
-		"required":             []string{"summary", "findings", "fix_assessment"},
+		"required":             []string{"summary", "findings", "fix_assessment", "convergence"},
 		"properties": map[string]any{
 			"summary": map[string]any{"type": "string"},
 			"fix_assessment": map[string]any{
@@ -51,6 +60,15 @@ func Schema() map[string]any {
 				"required":             []string{"verdict", "explanation"},
 				"properties": map[string]any{
 					"verdict":     map[string]any{"type": "string", "enum": []string{"not_applicable", "improvement", "mixed", "regression"}},
+					"explanation": map[string]any{"type": "string"},
+				},
+			},
+			"convergence": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"verdict", "explanation"},
+				"properties": map[string]any{
+					"verdict":     map[string]any{"type": "string", "enum": []string{"not_applicable", "converging", "not_converging"}},
 					"explanation": map[string]any{"type": "string"},
 				},
 			},
@@ -262,6 +280,12 @@ func Build(out Output, diff Commentable, p BuildParams) Payload {
 	if fa := out.FixAssessment; fa.Verdict != "" && fa.Verdict != "not_applicable" {
 		icon := map[string]string{"improvement": "✅", "mixed": "⚖️", "regression": "⚠️"}[fa.Verdict]
 		fmt.Fprintf(&b, "\n**Codebot's own fix commits since the last review:** %s %s. %s\n", icon, fa.Verdict, strings.TrimSpace(fa.Explanation))
+	}
+	switch cv := out.Convergence; cv.Verdict {
+	case "converging":
+		fmt.Fprintf(&b, "\n**Review process:** 📉 converging. %s\n", strings.TrimSpace(cv.Explanation))
+	case "not_converging":
+		fmt.Fprintf(&b, "\n**Review process:** 🛑 not converging, so codebot stops reviewing and fixing this PR. %s\n", strings.TrimSpace(cv.Explanation))
 	}
 	if len(overflow) > 0 {
 		b.WriteString("\n#### Findings that could not be posted inline\n\n")

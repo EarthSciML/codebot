@@ -14,17 +14,19 @@ import (
 	"github.com/ctessum/codebot/internal/config"
 	"github.com/ctessum/codebot/internal/model"
 	"github.com/ctessum/codebot/internal/prompts"
+	"github.com/ctessum/codebot/internal/reconcile"
 	"github.com/ctessum/codebot/internal/review"
 )
 
 // ReviewResult is the outcome of a review task.
 type ReviewResult struct {
-	Fix       review.FixAssessment
-	Findings  int
-	Posted    bool
-	ReviewURL string
-	Payload   review.Payload
-	TaskDir   string
+	Fix         review.FixAssessment
+	Convergence review.Convergence
+	Findings    int
+	Posted      bool
+	ReviewURL   string
+	Payload     review.Payload
+	TaskDir     string
 }
 
 type reviewPromptData struct {
@@ -36,6 +38,11 @@ type reviewPromptData struct {
 	ContextPath                           string
 	BotCommits                            []string // codebot fix commits among the new commits
 	BotLines, HumanLines                  int      // lines added by them / by humans in the new commits
+	// Convergence check (reviews after the first since the last human push).
+	Round                    int
+	History                  []string // earlier findings: "round N [severity] title — status"
+	PRBotLines, PRHumanLines int      // lines added by codebot / humans across the whole PR
+	PRBotCommits             int
 }
 
 // Review runs an adversarial review of pr at its current head and (if post)
@@ -73,6 +80,15 @@ func (w *Worker) Review(ctx context.Context, repo config.Repo, pr model.PR, last
 	}
 	if err := os.WriteFile(data.FullDiffPath, []byte(fullDiff+"\n"), 0o644); err != nil {
 		return nil, err
+	}
+	data.Round = round
+	if round > 1 {
+		data.History = findingHistory(pr, w.BotUser)
+		if cl, err := wt.LinesByAuthor(ctx, mergeBase, head, pol.Commit.Trailer); err == nil {
+			data.PRBotLines, data.PRHumanLines, data.PRBotCommits = cl.BotAdded, cl.HumanAdded, len(cl.BotCommits)
+		} else {
+			w.Log.Warn("counting PR lines", "err", err)
+		}
 	}
 	if pol.Review.Mode == "incremental" && lastReviewed != "" && lastReviewed != head && wt.IsAncestor(ctx, lastReviewed, head) {
 		inc, err := wt.Git(ctx, "diff", "--no-color", "--no-ext-diff", lastReviewed, head)
@@ -131,6 +147,10 @@ func (w *Worker) Review(ctx context.Context, repo config.Repo, pr model.PR, last
 		out.FixAssessment = review.FixAssessment{Verdict: "not_applicable"}
 	}
 	res.Fix = out.FixAssessment
+	if round <= 1 {
+		out.Convergence = review.Convergence{Verdict: "not_applicable"}
+	}
+	res.Convergence = out.Convergence
 	w.Log.Info("codex review finished", "pr", prRef(repo, pr), "task", taskID, "findings", res.Findings, "took", cr.Duration.Round(1e9))
 
 	res.Payload = review.Build(out, review.ParseDiff(fullDiff), review.BuildParams{
@@ -159,6 +179,47 @@ func (w *Worker) Review(ctx context.Context, repo config.Repo, pr model.PR, last
 	}
 	res.Posted, res.ReviewURL = true, rv.HTMLURL
 	return res, nil
+}
+
+// findingHistory lists codebot's earlier findings on the PR, oldest first,
+// with the round they came from and what became of them.
+func findingHistory(pr model.PR, bot string) []string {
+	var out []string
+	for _, t := range pr.Threads {
+		first := t.First()
+		if !strings.EqualFold(first.Author, bot) {
+			continue
+		}
+		sev := reconcile.FindingSeverity(first.Body)
+		if sev == "" {
+			continue
+		}
+		title, _, _ := strings.Cut(strings.TrimSpace(first.Body), "\n")
+		title = strings.Trim(strings.TrimPrefix(strings.TrimSpace(strings.Trim(title, "*")), "["+sev+"]"), " *")
+		status := "open"
+		if t.IsResolved {
+			status = "resolved"
+		}
+		for i := len(t.Comments) - 1; i > 0; i-- {
+			c := t.Comments[i]
+			if !strings.EqualFold(c.Author, bot) {
+				continue
+			}
+			for _, p := range []struct{ icon, what string }{{"✅", "fixed"}, {"🙅", "declined"}, {"🙋", "asked a maintainer"},
+				{"📝", "moved to an issue"}, {"👍", "kept as is"}} {
+				if strings.HasPrefix(c.Body, p.icon) {
+					status += ", " + p.what
+				}
+			}
+			break
+		}
+		round := "?"
+		if r := reconcile.FindingRound(first.Body); r > 0 {
+			round = fmt.Sprint(r)
+		}
+		out = append(out, fmt.Sprintf("round %s [%s] %s — %s", round, sev, title, status))
+	}
+	return out
 }
 
 // contextDoc renders the PR description and existing threads for codex.

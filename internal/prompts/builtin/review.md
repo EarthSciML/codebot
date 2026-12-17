@@ -68,6 +68,36 @@ concrete sentences.
 Set `fix_assessment` to verdict `not_applicable` with an empty explanation.
 {{- end}}
 
+{{if gt .Round 1 -}}
+## Is the review process converging?
+
+This is review round {{.Round}} on this PR since a human last pushed; each earlier round was followed
+by a codebot fix round. Each round, codebot fixes the blocking findings and you review the fixes.
+That process should end in production-ready code. It goes wrong when each fix brings new problems
+of similar weight, when fixes keep growing the code, or when the findings chase ever more obscure
+cases in code the fixes themselves added.
+
+Codebot's earlier findings on this PR, oldest first:
+{{range .History}}
+- {{.}}
+{{- else}}
+(none recorded)
+{{- end}}
+
+Across the whole PR, codebot's {{.PRBotCommits}} commit(s) have added {{.PRBotLines}} lines; human
+commits added {{.PRHumanLines}}.
+
+Judge in `convergence` whether the review process seems to be converging toward production-ready code
+with a reasonable number of lines added, taking into account your findings in this round and their
+weight compared to earlier rounds. `verdict` is `converging` (the remaining problems are getting fewer
+or smaller, and another fix round is likely to leave the PR ready), or `not_converging` (codebot should
+stop and hand the PR to a human: findings aren't shrinking, fixes keep introducing comparable problems,
+or the added code is out of proportion to what the PR set out to do). `explanation` is 1–3 concrete
+sentences for the maintainer, citing the rounds and line counts that drove the decision.
+{{- else -}}
+Set `convergence` to verdict `not_applicable` with an empty explanation.
+{{- end}}
+
 ## Output
 
 For each finding give:

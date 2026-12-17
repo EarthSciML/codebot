@@ -89,13 +89,13 @@ func (w *Worker) Act(ctx context.Context, repo config.Repo, perm model.Permissio
 			return err
 		}
 		if n >= repo.Policy.Limits.MaxTaskFailures {
-			return w.markStuck(ctx, repo, perm, in, d.State,
-				fmt.Sprintf("%s task failed %d time(s) in a row at %.8s", d.Action, n, pr.Head.OID), log)
+			return w.markStuck(ctx, repo, perm, in, d.State, reconcile.TrackOf(d.Action),
+				fmt.Sprintf("%s task failed %d time(s) in a row at %.8s", d.Action, n, pr.Head.OID), nil, log)
 		}
 	}
 
 	if d.Action == reconcile.ActMarkStuck {
-		return w.markStuck(ctx, repo, perm, in, d.State, d.State.StuckReason, log)
+		return w.markStuck(ctx, repo, perm, in, d.State, d.StuckTrack, d.Reason, &d.Labels, log)
 	}
 	if err := w.applyLabels(ctx, repo, pr, d.Labels, log); err != nil {
 		return err
@@ -147,12 +147,13 @@ func (w *Worker) runTask(ctx context.Context, repo config.Repo, in reconcile.Inp
 		if res, err = w.Review(ctx, repo, pr, st.LastReviewedSHA, st.Rounds+1, taskID, post); err == nil {
 			result = fmt.Sprintf(`{"findings":%d,"posted":%v,"url":%q,"dir":%q}`, res.Findings, res.Posted, res.ReviewURL, res.TaskDir)
 			log.Info("review done", "findings", res.Findings, "posted", res.Posted, "url", res.ReviewURL,
-				"fix_verdict", res.Fix.Verdict, "dir", res.TaskDir)
+				"fix_verdict", res.Fix.Verdict, "convergence", res.Convergence.Verdict, "dir", res.TaskDir)
 			if post {
 				st.LastReviewedSHA = pr.Head.OID
-				if res.Fix.Verdict == "regression" && repo.Policy.Review.StopOnFixRegression {
-					stuckReason = fmt.Sprintf("the reviewer judged codebot's own fix commits since the previous review "+
-						"a net regression ([review](%s)): %s Consider reverting them.", res.ReviewURL, strings.TrimSpace(res.Fix.Explanation))
+				if res.Convergence.Verdict == "not_converging" {
+					stuckReason = fmt.Sprintf("the reviewer judged that the review process is not converging toward "+
+						"production-ready code with a reasonable number of added lines ([review](%s)): %s",
+						res.ReviewURL, strings.TrimSpace(res.Convergence.Explanation))
 				}
 			}
 		}
@@ -192,7 +193,7 @@ func (w *Worker) runTask(ctx context.Context, repo config.Repo, in reconcile.Inp
 			return nil
 		}
 		w.removeProgressLabel(ctx, repo, in, d, log)
-		return w.markStuck(ctx, repo, in.Perm, in, st, needsHuman.Reason, log)
+		return w.markStuck(ctx, repo, in.Perm, in, st, reconcile.TrackOf(d.Action), needsHuman.Reason, nil, log)
 	}
 
 	status := store.TaskSucceeded
@@ -216,7 +217,7 @@ func (w *Worker) runTask(ctx context.Context, repo config.Repo, in reconcile.Inp
 		}
 		w.removeProgressLabel(ctx, repo, in, d, log)
 		if stuckReason != "" && status == store.TaskSucceeded {
-			return w.markStuck(ctx, repo, in.Perm, in, st, stuckReason, log)
+			return w.markStuck(ctx, repo, in.Perm, in, st, store.TrackReview, stuckReason, nil, log)
 		}
 	}
 	if status == store.TaskFailed {
@@ -239,31 +240,51 @@ func (w *Worker) removeProgressLabel(ctx context.Context, repo config.Repo, in r
 	}
 }
 
-func (w *Worker) markStuck(ctx context.Context, repo config.Repo, perm model.Permission, in reconcile.Input, st store.PRState, reason string, log *slog.Logger) error {
+// markStuck stops one track of work on a PR: it labels the PR, explains
+// why in a comment, and saves the state. plan, if given, is the full label
+// change to apply (from the reconciler); otherwise the track's label is added
+// and the approved label removed.
+func (w *Worker) markStuck(ctx context.Context, repo config.Repo, perm model.Permission, in reconcile.Input, st store.PRState,
+	track store.Track, reason string, plan *reconcile.LabelPlan, log *slog.Logger) error {
 	pr, l := in.PR, repo.Policy.Labels
-	st.StuckReason, st.StuckHead = reason, pr.Head.OID
+	label := reconcile.StuckLabel(l, track)
+	st.SetStuck(track, reason, pr.Head.OID)
 	if perm.CanLabel() {
-		plan := reconcile.LabelPlan{Add: []string{l.Stuck}}
-		for _, x := range []string{l.ChangesRequested, l.WaitingForCI, l.Reviewing, l.Fixing, l.Approved} {
-			if x != "" && pr.HasLabel(x) {
-				plan.Remove = append(plan.Remove, x)
+		if plan == nil {
+			plan = &reconcile.LabelPlan{}
+			if !pr.HasLabel(label) {
+				plan.Add = append(plan.Add, label)
+			}
+			if l.Approved != "" && pr.HasLabel(l.Approved) {
+				plan.Remove = append(plan.Remove, l.Approved)
 			}
 		}
 		// Label before saving state: the reconciler treats "stuck in state but
 		// no label" as a human having removed the label.
-		if err := w.applyLabels(ctx, repo, pr, plan, log); err != nil {
+		if err := w.applyLabels(ctx, repo, pr, *plan, log); err != nil {
 			return err
 		}
 	}
-	body := fmt.Sprintf("🤖 **Codebot is stuck on this PR** and has stopped working on it.\n\n"+
-		"**Reason:** %s\n\n"+
-		"To have codebot try again, push a new commit or remove the `%s` label. If codebot asked a question in a "+
-		"review thread, a maintainer's reply there (or resolving the thread) also restarts it.\n\n"+
-		"<!-- codebot:stuck head=%s -->", reason, l.Stuck, pr.Head.OID)
+	what := map[store.Track]string{
+		store.TrackReview:    "reviewing this PR and fixing review threads",
+		store.TrackCI:        "fixing this PR's failing CI",
+		store.TrackConflicts: "resolving this PR's merge conflicts",
+	}[track]
+	retry := fmt.Sprintf("To have codebot try again, push a new commit or remove the `%s` label.", label)
+	switch track {
+	case store.TrackReview:
+		retry += " If codebot asked a question in a review thread, a maintainer's reply there (or resolving the thread) also restarts it."
+	case store.TrackCI:
+		retry += " It also starts again by itself once all checks pass."
+	case store.TrackConflicts:
+		retry += " It also starts again by itself once the conflict is gone."
+	}
+	body := fmt.Sprintf("🤖 **Codebot has stopped %s** (`%s`). It keeps working on everything else.\n\n"+
+		"**Reason:** %s\n\n%s\n\n<!-- codebot:stuck track=%s head=%s -->", what, label, reason, retry, track, pr.Head.OID)
 	if err := w.GH.Comment(ctx, repo.Owner, repo.Name, pr.Number, body); err != nil {
 		log.Warn("posting stuck comment", "err", err)
 	}
-	log.Warn("marked stuck", "reason", reason)
+	log.Warn("marked stuck", "track", track, "reason", reason)
 	return w.Store.SavePR(st)
 }
 
@@ -273,7 +294,9 @@ var labelColors = map[string][2]string{
 	"reviewing":         {"fbca04", "Codebot is reviewing this PR"},
 	"fixing":            {"1d76db", "Codebot is pushing fixes to this PR"},
 	"approved":          {"0e8a16", "Codebot: reviewed, findings fixed, CI green"},
-	"stuck":             {"d93f0b", "Codebot gave up; needs a human"},
+	"stuck_review":      {"d93f0b", "Codebot stopped reviewing/fixing review threads; needs a human"},
+	"stuck_ci":          {"d93f0b", "Codebot stopped fixing CI; needs a human"},
+	"stuck_conflicts":   {"d93f0b", "Codebot stopped resolving merge conflicts; needs a human"},
 }
 
 func (w *Worker) applyLabels(ctx context.Context, repo config.Repo, pr model.PR, plan reconcile.LabelPlan, log *slog.Logger) error {
@@ -307,7 +330,8 @@ func (w *Worker) ensureLabels(ctx context.Context, repo config.Repo, log *slog.L
 	}
 	l := repo.Policy.Labels
 	ok := true
-	for role, name := range map[string]string{"changes_requested": l.ChangesRequested, "waiting_for_ci": l.WaitingForCI, "reviewing": l.Reviewing, "fixing": l.Fixing, "approved": l.Approved, "stuck": l.Stuck} {
+	for role, name := range map[string]string{"changes_requested": l.ChangesRequested, "waiting_for_ci": l.WaitingForCI, "reviewing": l.Reviewing, "fixing": l.Fixing, "approved": l.Approved,
+		"stuck_review": l.StuckReview, "stuck_ci": l.StuckCI, "stuck_conflicts": l.StuckConflicts} {
 		if name == "" {
 			continue // disabled optional label
 		}

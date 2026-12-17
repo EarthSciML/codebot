@@ -113,11 +113,8 @@ type Review struct {
 	// after the first (a round = one review→fix cycle since the last human
 	// push). Others are posted as advisory and don't block approval.
 	LaterRoundBlockingSeverities []string `yaml:"later_round_blocking_severities"`
-	// StopOnFixRegression: when an incremental review judges codebot's own
-	// fix commits a net regression, mark the PR stuck instead of fixing on.
-	StopOnFixRegression   bool   `yaml:"stop_on_fix_regression"`
-	PostEventWithFindings string `yaml:"post_event_with_findings"` // REQUEST_CHANGES | COMMENT
-	MaxInlineComments     int    `yaml:"max_inline_comments"`
+	PostEventWithFindings        string   `yaml:"post_event_with_findings"` // REQUEST_CHANGES | COMMENT
+	MaxInlineComments            int      `yaml:"max_inline_comments"`
 }
 
 type CI struct {
@@ -152,6 +149,9 @@ type CISpeed struct {
 }
 
 type Limits struct {
+	// MaxRounds is an optional backstop on review→fix cycles since the last
+	// human push; 0 = none. Normally each review after the first decides
+	// whether the process is converging (see review.md).
 	MaxRounds                  int      `yaml:"max_rounds"`
 	MaxCIAttempts              int      `yaml:"max_ci_attempts"`
 	MaxConflictAttempts        int      `yaml:"max_conflict_attempts"`
@@ -229,12 +229,16 @@ type Labels struct {
 	ChangesRequested string `yaml:"changes_requested"`
 	// WaitingForCI is on while pending checks are all that is left. Both
 	// optional labels are disabled by an empty name.
-	WaitingForCI  string `yaml:"waiting_for_ci"`
-	Reviewing     string `yaml:"reviewing"`
-	Fixing        string `yaml:"fixing"`
-	Approved      string `yaml:"approved"`
-	Stuck         string `yaml:"stuck"`
-	CreateMissing bool   `yaml:"create_missing"`
+	WaitingForCI string `yaml:"waiting_for_ci"`
+	Reviewing    string `yaml:"reviewing"`
+	Fixing       string `yaml:"fixing"`
+	Approved     string `yaml:"approved"`
+	// Stuck labels, one per kind of work. Each stops only its own kind:
+	// review (reviews and review-thread fixes), CI fixes, or conflict merges.
+	StuckReview    string `yaml:"stuck_review"`
+	StuckCI        string `yaml:"stuck_ci"`
+	StuckConflicts string `yaml:"stuck_conflicts"`
+	CreateMissing  bool   `yaml:"create_missing"`
 }
 
 type Commit struct {
@@ -265,7 +269,6 @@ func BuiltinPolicy() Policy {
 			Mode:                         "incremental",
 			BlockingSeverities:           []string{"blocking", "important", "nit"},
 			LaterRoundBlockingSeverities: []string{"blocking", "important", "nit"},
-			StopOnFixRegression:          true,
 			PostEventWithFindings:        "REQUEST_CHANGES",
 			MaxInlineComments:            50,
 		},
@@ -285,8 +288,8 @@ func BuiltinPolicy() Policy {
 			MaxWorkflowsPerCheck: 2,
 		},
 		Limits: Limits{
-			MaxRounds:                  3,
-			MaxBotLineRatio:            1.0,
+			MaxRounds:                  0,
+			MaxBotLineRatio:            0,
 			BotLineAllowance:           150,
 			MaxCIAttempts:              3,
 			MaxConflictAttempts:        2,
@@ -315,7 +318,9 @@ func BuiltinPolicy() Policy {
 			Reviewing:        "bot reviewing",
 			Fixing:           "bot fixing",
 			Approved:         "bot approved",
-			Stuck:            "bot stuck",
+			StuckReview:      "bot review stuck",
+			StuckCI:          "bot CI stuck",
+			StuckConflicts:   "bot conflicts stuck",
 			CreateMissing:    true,
 		},
 		Commit: Commit{AuthorName: "", AuthorEmail: "", Trailer: "Codebot-Task"},
@@ -571,7 +576,7 @@ func validatePolicy(where string, p Policy) []string {
 	if p.Limits.MaxBotLineRatio < 0 || p.Limits.BotLineAllowance < 0 {
 		add("limits.max_bot_line_ratio and limits.bot_line_allowance must be >= 0")
 	}
-	if p.Limits.MaxRounds < 1 || p.Limits.MaxTaskFailures < 1 || p.Limits.MaxCIAttempts < 0 || p.Limits.MaxConflictAttempts < 0 {
+	if p.Limits.MaxRounds < 0 || p.Limits.MaxTaskFailures < 1 || p.Limits.MaxCIAttempts < 0 || p.Limits.MaxConflictAttempts < 0 {
 		add("limits: max_rounds and max_task_failures must be >= 1, other caps >= 0")
 	}
 	if p.Limits.TaskTimeout.D() < time.Minute {
@@ -600,10 +605,10 @@ func validatePolicy(where string, p Policy) []string {
 		}
 	}
 	l := p.Labels
-	required := []string{l.Reviewing, l.Fixing, l.Approved, l.Stuck}
+	required := []string{l.Reviewing, l.Fixing, l.Approved, l.StuckReview, l.StuckCI, l.StuckConflicts}
 	for _, n := range required {
 		if strings.TrimSpace(n) == "" {
-			add("labels: reviewing, fixing, approved and stuck must all be set")
+			add("labels: reviewing, fixing, approved, stuck_review, stuck_ci and stuck_conflicts must all be set")
 			break
 		}
 	}

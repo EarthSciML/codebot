@@ -23,7 +23,7 @@ type Action string
 
 const (
 	ActSkip             Action = "skip"   // PR is out of scope
-	ActStuck            Action = "stuck"  // already stuck; waiting for a human
+	ActStuck            Action = "stuck"  // nothing to do: stuck on every track with work left
 	ActWait             Action = "wait"   // nothing to do until something changes
 	ActDone             Action = "done"   // approved at this head; nothing to do
 	ActReview           Action = "review" // run a review task
@@ -31,7 +31,7 @@ const (
 	ActFixCI            Action = "fix-ci"
 	ActResolveConflicts Action = "resolve-conflicts"
 	ActApprove          Action = "approve"    // add the approved label
-	ActMarkStuck        Action = "mark-stuck" // add the stuck label + comment
+	ActMarkStuck        Action = "mark-stuck" // mark one track stuck: label + comment
 )
 
 // IsTask reports whether the action starts a codex task.
@@ -99,9 +99,10 @@ type Decision struct {
 	CISignature  string         // for fix-ci: identifies this failure set
 	State        store.PRState  // state to persist (may equal Input.State)
 	StateChanged bool
-	ClearThreads bool // forget thread records (human push / unstick)
-	Unstuck      bool // a maintainer answered a thread the bot was waiting on: remove the stuck label
-	WaitingForCI bool // only pending/missing checks stand between the PR and approval
+	ClearThreads bool          // forget thread records (human push / review unstuck)
+	StuckTrack   store.Track   // for mark-stuck: the track to mark
+	Unstuck      []store.Track // tracks unstuck by this decision: remove their labels
+	WaitingForCI bool          // only pending/missing checks stand between the PR and approval
 	Labels       LabelPlan
 }
 
@@ -113,6 +114,37 @@ func Decide(in Input) Decision {
 	return d
 }
 
+// StuckLabel is the label of a track.
+func StuckLabel(l config.Labels, t store.Track) string {
+	switch t {
+	case store.TrackCI:
+		return l.StuckCI
+	case store.TrackConflicts:
+		return l.StuckConflicts
+	}
+	return l.StuckReview
+}
+
+// TrackOf is the track a task kind belongs to.
+func TrackOf(a Action) store.Track {
+	switch a {
+	case ActFixCI:
+		return store.TrackCI
+	case ActResolveConflicts:
+		return store.TrackConflicts
+	}
+	return store.TrackReview
+}
+
+// isStuck reports whether a track is stuck: by codebot's state, or because
+// its label is on (a human may add one to stop that kind of work).
+func isStuck(in Input, st store.PRState, t store.Track, unstuck []store.Track) bool {
+	if st.Stuck(t) != "" {
+		return true
+	}
+	return in.Perm.CanLabel() && in.PR.HasLabel(StuckLabel(in.Policy.Labels, t)) && !slices.Contains(unstuck, t)
+}
+
 func decide(in Input) Decision {
 	pr, pol := in.PR, in.Policy
 	st := in.State
@@ -121,129 +153,150 @@ func decide(in Input) Decision {
 	if why := ineligible(in); why != "" {
 		return Decision{Action: ActSkip, Reason: why, State: st}
 	}
-
-	// --- bookkeeping: detect human pushes and manual unsticking ---
 	head := pr.Head.OID
+	failed, pendingChecks, missing := evalChecks(pr.Checks, pol.CI)
+
+	// --- bookkeeping: human pushes and unsticking ---
 	if st.LastSeenHead != head {
 		if st.LastSeenHead != "" && !pr.Head.HasTrailer(pol.Commit.Trailer) {
-			// A human (or GitHub's "update branch") pushed: give the bot a fresh budget.
+			// A human (or GitHub's "update branch") pushed: a fresh start on every track.
 			st = resetBudget(st)
 			d.ClearThreads = true
+			for _, t := range store.Tracks {
+				if pr.HasLabel(StuckLabel(pol.Labels, t)) {
+					d.Unstuck = append(d.Unstuck, t)
+				}
+			}
 		}
 		st.LastSeenHead = head
 	}
-	if st.StuckReason != "" && in.Perm.CanLabel() && !pr.HasLabel(pol.Labels.Stuck) {
-		// A human removed the stuck label: try again.
-		st = resetBudget(st)
-		d.ClearThreads = true
+	unstick := func(t store.Track) {
+		if t == store.TrackReview {
+			d.ClearThreads = true
+		}
+		st.SetStuck(t, "", "")
+		d.Unstuck = append(d.Unstuck, t)
 	}
-	if (st.StuckReason != "" || pr.HasLabel(pol.Labels.Stuck)) && in.Perm.CanLabel() && answeredThread(in) {
-		// A maintainer replied to a thread the bot declined or asked them
-		// about: act on the answer.
-		st = resetBudget(st)
-		d.ClearThreads, d.Unstuck = true, true
+	for _, t := range store.Tracks {
+		if st.Stuck(t) != "" && in.Perm.CanLabel() && !pr.HasLabel(StuckLabel(pol.Labels, t)) {
+			st.SetStuck(t, "", "") // a human removed the label: try again
+			if t == store.TrackReview {
+				d.ClearThreads = true
+			}
+		}
+	}
+	if isStuck(in, st, store.TrackReview, nil) && in.Perm.CanLabel() && answeredThread(in) {
+		unstick(store.TrackReview) // a maintainer answered a thread the bot was waiting on
+	}
+	if isStuck(in, st, store.TrackConflicts, nil) && pr.Mergeable == model.MergeableOK {
+		unstick(store.TrackConflicts) // the conflict is gone
+	}
+	if isStuck(in, st, store.TrackCI, nil) && len(failed)+len(pendingChecks)+len(missing) == 0 && len(pr.Checks) > 0 {
+		unstick(store.TrackCI) // checks are green again
 	}
 	d.State = st
+	stuckOn := func(t store.Track) bool { return isStuck(in, st, t, d.Unstuck) }
 
-	if pr.HasLabel(pol.Labels.Stuck) && !d.Unstuck {
-		d.Action, d.Reason = ActStuck, "stuck label present"
-		if st.StuckReason != "" {
-			d.Reason = "stuck: " + st.StuckReason
-		}
-		return d
-	}
-	if st.StuckReason != "" {
-		d.Action, d.Reason = ActStuck, "stuck: "+st.StuckReason+" (push a commit to retry)"
-		return d
-	}
 	if in.Running != "" {
 		d.Action, d.Reason = ActWait, in.Running+" task running"
 		return d
 	}
 
 	canPush := canPushPR(in)
-	stuck := func(reason string) Decision {
-		d.Action, d.Reason = ActMarkStuck, reason
-		d.State.StuckReason, d.State.StuckHead = reason, head
+	stuck := func(t store.Track, reason string) Decision {
+		d.Action, d.Reason, d.StuckTrack = ActMarkStuck, reason, t
+		d.State.SetStuck(t, reason, head)
 		return d
 	}
 	wait := func(reason string) Decision {
 		d.Action, d.Reason = ActWait, reason
 		return d
 	}
+	var stuckWork []string // tracks with work left that are stuck
 
 	// 1. Merge conflicts, proactively.
 	if pr.Mergeable == model.Conflicting && pol.Conflicts.Proactive {
 		switch {
+		case stuckOn(store.TrackConflicts):
+			stuckWork = append(stuckWork, "conflicts")
 		case !canPush:
 			return wait("merge conflict with " + pr.BaseRef + "; bot cannot push to this PR")
 		case st.ConflictAttempts >= pol.Limits.MaxConflictAttempts:
-			return stuck(fmt.Sprintf("merge conflict with %s persists after %d attempt(s)", pr.BaseRef, st.ConflictAttempts))
+			return stuck(store.TrackConflicts, fmt.Sprintf("merge conflict with %s persists after %d attempt(s)", pr.BaseRef, st.ConflictAttempts))
+		default:
+			d.Action, d.Reason = ActResolveConflicts, "merge conflict with "+pr.BaseRef
+			return d
 		}
-		d.Action, d.Reason = ActResolveConflicts, "merge conflict with "+pr.BaseRef
-		return d
 	}
 
-	// 2. Unreviewed commits.
-	if head != st.LastReviewedSHA {
-		d.Action = ActReview
-		if st.LastReviewedSHA == "" || pol.Review.Mode == "full" {
-			d.Reason = "head " + short(head) + " not reviewed"
-		} else {
-			d.Reason = "new commits since " + short(st.LastReviewedSHA)
-		}
-		return d
-	}
-
-	// 3. Review threads.
+	// 2–3. Review: unreviewed commits, then review threads.
 	pending, blocked := classifyThreads(in)
-	if len(pending) > 0 {
-		switch {
-		case !canPush:
-			return wait(fmt.Sprintf("%d unresolved thread(s); bot cannot push to this PR", len(pending)))
-		case st.Rounds >= pol.Limits.MaxRounds:
-			return stuck(fmt.Sprintf("%d unresolved thread(s) after %d fix round(s)", len(pending), st.Rounds))
+	if stuckOn(store.TrackReview) {
+		stuckWork = append(stuckWork, "review")
+	} else {
+		if head != st.LastReviewedSHA {
+			d.Action = ActReview
+			if st.LastReviewedSHA == "" || pol.Review.Mode == "full" {
+				d.Reason = "head " + short(head) + " not reviewed"
+			} else {
+				d.Reason = "new commits since " + short(st.LastReviewedSHA)
+			}
+			return d
 		}
-		d.Action, d.Threads = ActFixReview, pending
-		d.Reason = fmt.Sprintf("%d unresolved thread(s)", len(pending))
-		return d
+		if len(pending) > 0 {
+			switch {
+			case !canPush:
+				return wait(fmt.Sprintf("%d unresolved thread(s); bot cannot push to this PR", len(pending)))
+			case pol.Limits.MaxRounds > 0 && st.Rounds >= pol.Limits.MaxRounds:
+				return stuck(store.TrackReview, fmt.Sprintf("%d unresolved thread(s) after %d fix round(s) (limits.max_rounds)", len(pending), st.Rounds))
+			}
+			d.Action, d.Threads = ActFixReview, pending
+			d.Reason = fmt.Sprintf("%d unresolved thread(s)", len(pending))
+			return d
+		}
+		if len(blocked) > 0 {
+			return stuck(store.TrackReview, fmt.Sprintf("%d unresolved thread(s) the bot declined or flagged for a human", len(blocked)))
+		}
 	}
 
 	// 4. CI.
-	failed, pendingChecks, missing := evalChecks(pr.Checks, pol.CI)
 	if len(failed) > 0 {
 		sig := ciSignature(failed)
 		names := sig
 		switch {
+		case stuckOn(store.TrackCI):
+			stuckWork = append(stuckWork, "CI")
 		case !pol.CI.FixFailures:
 			return wait("failing checks: " + names + " (ci.fix_failures is off)")
 		case !canPush:
 			return wait("failing checks: " + names + "; bot cannot push to this PR")
 		case pol.Limits.StuckOnRepeatedCISignature && st.LastCISignature == sig:
-			return stuck("same checks still failing after a fix attempt: " + names)
+			return stuck(store.TrackCI, "same checks still failing after a fix attempt: "+names)
 		case st.CIAttempts >= pol.Limits.MaxCIAttempts:
-			return stuck(fmt.Sprintf("checks still failing after %d fix attempt(s): %s", st.CIAttempts, names))
+			return stuck(store.TrackCI, fmt.Sprintf("checks still failing after %d fix attempt(s): %s", st.CIAttempts, names))
+		default:
+			d.Action, d.FailedChecks, d.CISignature = ActFixCI, failed, sig
+			d.Reason = "failing checks: " + names
+			return d
 		}
-		d.Action, d.FailedChecks, d.CISignature = ActFixCI, failed, sig
-		d.Reason = "failing checks: " + names
+	}
+	if len(stuckWork) > 0 {
+		d.Action, d.Reason = ActStuck, "stuck on "+strings.Join(stuckWork, ", ")
 		return d
 	}
 	if len(missing) > 0 || len(pendingChecks) > 0 {
 		// Only CI is left if nothing after this step would block approval.
-		d.WaitingForCI = len(blocked) == 0 && !pr.ThreadsTruncated && pr.Mergeable != model.Conflicting
+		d.WaitingForCI = !anyStuck(in, st, d.Unstuck) && !pr.ThreadsTruncated && pr.Mergeable != model.Conflicting
 		if len(missing) > 0 {
 			return wait("required checks not reported: " + strings.Join(missing, ", "))
 		}
 		return wait(fmt.Sprintf("%d check(s) pending", len(pendingChecks)))
 	}
 
-	// 5. Threads the bot declined or flagged need a human.
-	if len(blocked) > 0 {
-		return stuck(fmt.Sprintf("%d unresolved thread(s) the bot declined or flagged for a human", len(blocked)))
-	}
-
-	// 6. Anything else that stops approval.
+	// 5. Anything else that stops approval.
 	switch {
+	case anyStuck(in, st, d.Unstuck):
+		return wait("a stuck label is on")
 	case pr.ThreadsTruncated:
 		return wait("more than 100 review threads; not supported yet")
 	case pr.Mergeable == model.Conflicting:
@@ -252,7 +305,7 @@ func decide(in Input) Decision {
 		return wait("GitHub is still computing mergeability")
 	}
 
-	// 7. All clear.
+	// 6. All clear.
 	if st.ApprovedSHA == head && pr.HasLabel(pol.Labels.Approved) {
 		d.Action, d.Reason = ActDone, "approved at "+short(head)
 		return d
@@ -262,9 +315,19 @@ func decide(in Input) Decision {
 	return d
 }
 
+func anyStuck(in Input, st store.PRState, unstuck []store.Track) bool {
+	for _, t := range store.Tracks {
+		if isStuck(in, st, t, unstuck) {
+			return true
+		}
+	}
+	return false
+}
+
 func resetBudget(st store.PRState) store.PRState {
-	st.Rounds, st.CIAttempts, st.ConflictAttempts = 0, 0, 0
-	st.LastCISignature, st.StuckReason, st.StuckHead = "", "", ""
+	for _, t := range store.Tracks {
+		st.SetStuck(t, "", "")
+	}
 	return st
 }
 
@@ -444,16 +507,23 @@ func PlanLabels(in Input, d Decision) LabelPlan {
 	if next == "" && d.Action.IsTask() {
 		next = string(d.Action)
 	}
-	stuck := d.Action == ActStuck || d.Action == ActMarkStuck
+	trackStuck := map[store.Track]bool{}
+	for _, t := range store.Tracks {
+		trackStuck[t] = isStuck(in, d.State, t, d.Unstuck)
+	}
 	want := map[string]bool{
-		l.Reviewing:        !stuck && next == config.TaskReview,
-		l.Fixing:           !stuck && next != "" && next != config.TaskReview,
+		l.Reviewing:        next == config.TaskReview,
+		l.Fixing:           next != "" && next != config.TaskReview,
 		l.Approved:         d.Action == ActApprove || d.Action == ActDone,
-		l.ChangesRequested: !stuck && hasOutstanding(in),
+		l.ChangesRequested: hasOutstanding(in, trackStuck),
 		l.WaitingForCI:     d.WaitingForCI,
+		l.StuckReview:      trackStuck[store.TrackReview],
+		l.StuckCI:          trackStuck[store.TrackCI],
+		l.StuckConflicts:   trackStuck[store.TrackConflicts],
 	}
 	var p LabelPlan
-	for _, name := range []string{l.ChangesRequested, l.WaitingForCI, l.Reviewing, l.Fixing, l.Approved} {
+	for _, name := range []string{l.ChangesRequested, l.WaitingForCI, l.Reviewing, l.Fixing, l.Approved,
+		l.StuckReview, l.StuckCI, l.StuckConflicts} {
 		if name == "" {
 			continue
 		}
@@ -464,28 +534,22 @@ func PlanLabels(in Input, d Decision) LabelPlan {
 			p.Remove = append(p.Remove, name)
 		}
 	}
-	if d.Action == ActMarkStuck && !in.PR.HasLabel(l.Stuck) {
-		p.Add = append(p.Add, l.Stuck)
-	}
-	if d.Unstuck && !stuck && in.PR.HasLabel(l.Stuck) {
-		p.Remove = append(p.Remove, l.Stuck)
-	}
 	return p
 }
 
-// hasOutstanding reports whether the PR has known work left: unresolved
-// actionable threads, failing checks, or a merge conflict. It ignores the
+// hasOutstanding reports whether the PR has known work left on a track that
+// isn't stuck: unresolved actionable threads, failing checks, or a merge conflict. It ignores the
 // action order, so the label stays put while e.g. a new commit is reviewed.
-func hasOutstanding(in Input) bool {
-	if in.PR.Mergeable == model.Conflicting {
+func hasOutstanding(in Input, stuck map[store.Track]bool) bool {
+	if in.PR.Mergeable == model.Conflicting && !stuck[store.TrackConflicts] {
 		return true
 	}
 	pending, blocked := classifyThreads(in)
-	if len(pending)+len(blocked) > 0 {
+	if len(pending)+len(blocked) > 0 && !stuck[store.TrackReview] {
 		return true
 	}
 	failed, _, _ := evalChecks(in.PR.Checks, in.Policy.CI)
-	return len(failed) > 0
+	return len(failed) > 0 && !stuck[store.TrackCI]
 }
 
 func compileAll(res []string) []*regexp.Regexp {

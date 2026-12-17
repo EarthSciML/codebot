@@ -22,7 +22,7 @@ func TestDefaultsApplied(t *testing.T) {
 		t.Errorf("daemon defaults not applied: %+v", cfg)
 	}
 	p := cfg.Repos[0].Policy
-	if p.Limits.MaxRounds != 3 || p.Codex.Model != "gpt-6.2-sol" || p.Codex.ReasoningEffort != "xhigh" {
+	if p.Limits.MaxRounds != 0 || p.Codex.Model != "gpt-6.2-sol" || p.Codex.ReasoningEffort != "xhigh" {
 		t.Errorf("builtin policy not applied: %+v", p)
 	}
 	if p.Codex.ForTask(TaskReview).Sandbox != "read-only" {
@@ -66,7 +66,7 @@ repos:
 	if got := b.Policy.Scope.ForkOwnerAllowlist; len(got) != 2 || got[0] != "bob" {
 		t.Errorf("lists should replace, got %v", got)
 	}
-	if b.Policy.Labels.Approved != "LGTM bot" || b.Policy.Labels.Stuck != "bot stuck" {
+	if b.Policy.Labels.Approved != "LGTM bot" || b.Policy.Labels.StuckReview != "bot review stuck" {
 		t.Errorf("labels = %+v", b.Policy.Labels)
 	}
 	r := a.Policy.Codex.ForTask(TaskReview)
@@ -126,10 +126,10 @@ func TestOptionalLabels(t *testing.T) {
 	if cfg.Defaults.Labels.WaitingForCI != "" {
 		t.Error("not disabled")
 	}
-	if _, err := Parse([]byte(minimal + "defaults: {labels: {stuck: \"\"}}\n")); err == nil {
+	if _, err := Parse([]byte(minimal + "defaults: {labels: {stuck_ci: \"\"}}\n")); err == nil {
 		t.Error("required label may not be empty")
 	}
-	if _, err := Parse([]byte(minimal + "defaults: {labels: {waiting_for_ci: bot stuck}}\n")); err == nil {
+	if _, err := Parse([]byte(minimal + "defaults: {labels: {waiting_for_ci: bot CI stuck}}\n")); err == nil {
 		t.Error("duplicate label names should be rejected")
 	}
 }

@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -99,5 +100,40 @@ func TestFollowUpHelpers(t *testing.T) {
 	}
 	if r := threadReply("needs_human", "Options: A or B.", "", "", config.Repo{Policy: pol}, 3); !strings.Contains(r, "**To answer:** reply in this thread") {
 		t.Errorf("needs_human reply lacks instructions: %s", r)
+	}
+}
+
+func TestConvergencePrompt(t *testing.T) {
+	rv := reviewPromptData{Repo: "o/r", Number: 1, Round: 3, PRBotLines: 400, PRHumanLines: 120, PRBotCommits: 2,
+		History: []string{"round 1 [blocking] Off by one — resolved, fixed"}}
+	out, err := prompts.Render("", config.TaskReview, rv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{"review round 3", "- round 1 [blocking] Off by one — resolved, fixed",
+		"2 commit(s) have added 400 lines", "added 120.", "`not_converging`"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("review prompt missing %q", w)
+		}
+	}
+	rv.Round = 1
+	if out, _ = prompts.Render("", config.TaskReview, rv); !strings.Contains(out, "Set `convergence` to verdict `not_applicable`") {
+		t.Error("first review should not ask about convergence")
+	}
+}
+
+func TestFindingHistory(t *testing.T) {
+	pr := model.PR{Threads: []model.Thread{
+		{IsResolved: true, Comments: []model.Comment{
+			{Author: "bot", Body: "**[blocking] Off by one**\n\nx\n\n<!-- codebot:severity=blocking --><!-- codebot:round=1 -->"},
+			{Author: "bot", Body: "✅ Fixed in abc."}}},
+		{Comments: []model.Comment{
+			{Author: "bot", Body: "**[important] Slow loop**\n\n<!-- codebot:severity=important --><!-- codebot:round=2 -->"}}},
+		{Comments: []model.Comment{{Author: "alice", Body: "human"}}},
+	}}
+	got := findingHistory(pr, "bot")
+	want := []string{"round 1 [blocking] Off by one — resolved, fixed", "round 2 [important] Slow loop — open"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q", got)
 	}
 }
