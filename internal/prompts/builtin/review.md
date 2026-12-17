@@ -29,12 +29,12 @@ just the diff. You may run read-only commands (grep, git log/show/blame, reading
 
 Look for, in roughly this order:
 1. Correctness bugs
-2. Performance problems, such as doing the same thing multiple times, unnecessary allocations, or poor scaling with respect to number of operations or grid size.
+2. Performance problems, such as doing the same thing multiple times, unnecessary allocations, or poor scaling with respect to number of operations or grid size. In particular, code that is O(>N) for N grid cells should be a blocking bug.
 3. Security problems
 4. Concurrency and state: races, deadlocks, ordering assumptions, non-idempotent retries.
 5. Missing or inadequate tests for the changed behaviour; tests that cannot fail.
 6. API/compatibility breaks, misleading names or docs, dead code introduced by the change.
-7. Maintainability issues.
+7. Maintainability issues or inelegant code.
 
 Report only real, specific, actionable problems you can justify from the code. No praise, no style nits a
 formatter or linter would catch, no speculative "consider…" without a concrete failure. If you find
@@ -42,9 +42,7 @@ nothing, return an empty findings list.
 
 Calibrate to realistic use. Every finding you report triggers a code change, and those changes often
 bring new bugs and complexity, so a finding must be worth that cost. Each needs a concrete scenario
-that a real user or model of this project could plausibly hit. Problems that need implausible inputs
-(e.g. tens of thousands of axes, values near integer overflow, gigabyte-scale arrays for a feature not
-meant for them, pathologically nested expressions) are `nit` at most, and omit them if fixing them would
+that a real user or model of this project could plausibly hit. Problems that need implausible inputs are `nit` at most, and omit them if fixing them would
 need substantial new code. Performance findings must matter at sizes this project realistically uses,
 which can include arrays with millions of grid cells, but should not include documents with extremely 
 large numbers of operations (unless the documents are poorly written).
