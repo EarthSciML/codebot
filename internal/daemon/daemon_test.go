@@ -21,3 +21,25 @@ func TestSortCandidatesIsFair(t *testing.T) {
 		}
 	}
 }
+
+func TestPaceWait(t *testing.T) {
+	poll := 90 * time.Second
+	for _, tc := range []struct {
+		name                     string
+		cost, remaining, reserve int
+		untilReset               time.Duration
+		want                     time.Duration
+		pause                    bool
+	}{
+		{"plenty of budget", 4, 4000, 500, time.Hour, poll, false},
+		{"unknown cost", 0, 10, 500, time.Hour, poll, false},
+		// 600-500 = 100 usable points, 10 a pass: 10 passes over 30 minutes.
+		{"tight budget stretches the wait", 10, 600, 500, 30 * time.Minute, 3 * time.Minute, false},
+		{"nothing left: wait for the reset", 10, 505, 500, 20 * time.Minute, 20*time.Minute + 5*time.Second, true},
+	} {
+		got, pause := paceWait(poll, tc.cost, tc.remaining, tc.untilReset, tc.reserve)
+		if got != tc.want || pause != tc.pause {
+			t.Errorf("%s: paceWait = %v, %v; want %v, %v", tc.name, got, pause, tc.want, tc.pause)
+		}
+	}
+}

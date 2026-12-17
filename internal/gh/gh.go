@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -18,6 +20,12 @@ type Client struct {
 	token   string
 	http    *http.Client
 	baseURL string // https://api.github.com
+
+	// ThreadMaxAge bounds how long Snapshot reuses an unchanged PR's review
+	// threads; 0 means DefaultThreadMaxAge.
+	ThreadMaxAge time.Duration
+	threadMu     sync.Mutex
+	threads      map[string]*threadEntry // "owner/name#N"
 }
 
 // TokenFromGH gets the stored token for a gh account without printing it.
@@ -39,7 +47,8 @@ func TokenFromGH(ctx context.Context, user string) (string, error) {
 
 // New returns a client using token.
 func New(token string) *Client {
-	return &Client{token: token, http: &http.Client{Timeout: 60 * time.Second}, baseURL: "https://api.github.com"}
+	return &Client{token: token, http: &http.Client{Timeout: 60 * time.Second}, baseURL: "https://api.github.com",
+		threads: map[string]*threadEntry{}}
 }
 
 // Viewer returns the login the token belongs to.
@@ -68,12 +77,54 @@ func (c *Client) GraphQL(ctx context.Context, query string, vars map[string]any,
 	}
 	if len(resp.Errors) > 0 {
 		msgs := make([]string, len(resp.Errors))
+		limited := false
 		for i, e := range resp.Errors {
 			msgs[i] = e.Message
+			limited = limited || e.Type == "RATE_LIMITED" || strings.Contains(strings.ToLower(e.Message), "rate limit")
 		}
-		return fmt.Errorf("graphql: %s", strings.Join(msgs, "; "))
+		err := fmt.Errorf("graphql: %s", strings.Join(msgs, "; "))
+		if limited {
+			return &RateLimitError{err}
+		}
+		return err
 	}
 	return json.Unmarshal(resp.Data, out)
+}
+
+// RateLimitError means GitHub refused a request because the account's rate
+// limit is used up.
+type RateLimitError struct{ err error }
+
+func (e *RateLimitError) Error() string { return e.err.Error() }
+func (e *RateLimitError) Unwrap() error { return e.err }
+
+// IsRateLimited reports whether err is GitHub refusing a request for rate
+// limiting, as a GraphQL error or a 403/429 response.
+func IsRateLimited(err error) bool {
+	var rle *RateLimitError
+	if errors.As(err, &rle) {
+		return true
+	}
+	var ae *APIError
+	return errors.As(err, &ae) && (ae.Status == http.StatusForbidden || ae.Status == http.StatusTooManyRequests) &&
+		strings.Contains(strings.ToLower(ae.Body), "rate limit")
+}
+
+// GraphQLRateLimit reads the account's GraphQL budget. The rate_limit
+// endpoint does not count against any limit.
+func (c *Client) GraphQLRateLimit(ctx context.Context) (remaining int, reset time.Time, err error) {
+	var out struct {
+		Resources struct {
+			GraphQL struct {
+				Remaining int   `json:"remaining"`
+				Reset     int64 `json:"reset"`
+			} `json:"graphql"`
+		} `json:"resources"`
+	}
+	if err := c.REST(ctx, http.MethodGet, "/rate_limit", nil, &out); err != nil {
+		return 0, time.Time{}, err
+	}
+	return out.Resources.GraphQL.Remaining, time.Unix(out.Resources.GraphQL.Reset, 0), nil
 }
 
 // REST performs a REST call; body and out may be nil.

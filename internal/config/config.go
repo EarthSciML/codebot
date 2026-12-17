@@ -51,6 +51,8 @@ type Config struct {
 	DataDir            string
 	GitHubUser         string
 	PollInterval       Duration
+	ThreadRefresh      Duration // reuse an unchanged PR's review threads this long
+	GraphQLReserve     int      // GraphQL points per hour to leave for other users of the account
 	MaxConcurrentTasks int
 	ShutdownGrace      Duration
 	LogLevel           string
@@ -332,6 +334,8 @@ type fileConfig struct {
 	DataDir            string    `yaml:"data_dir"`
 	GitHubUser         string    `yaml:"github_user"`
 	PollInterval       *Duration `yaml:"poll_interval"`
+	ThreadRefresh      *Duration `yaml:"thread_refresh"`
+	GraphQLReserve     *int      `yaml:"graphql_reserve"`
 	MaxConcurrentTasks *int      `yaml:"max_concurrent_tasks"`
 	ShutdownGrace      *Duration `yaml:"shutdown_grace"`
 	LogLevel           string    `yaml:"log_level"`
@@ -369,12 +373,20 @@ func Parse(b []byte) (*Config, error) {
 		DataDir:            fc.DataDir,
 		GitHubUser:         fc.GitHubUser,
 		PollInterval:       Duration(90 * time.Second),
+		ThreadRefresh:      Duration(10 * time.Minute),
+		GraphQLReserve:     500,
 		MaxConcurrentTasks: 4,
 		ShutdownGrace:      Duration(60 * time.Second),
 		LogLevel:           fc.LogLevel,
 	}
 	if fc.PollInterval != nil {
 		cfg.PollInterval = *fc.PollInterval
+	}
+	if fc.ThreadRefresh != nil {
+		cfg.ThreadRefresh = *fc.ThreadRefresh
+	}
+	if fc.GraphQLReserve != nil {
+		cfg.GraphQLReserve = *fc.GraphQLReserve
 	}
 	if fc.MaxConcurrentTasks != nil {
 		cfg.MaxConcurrentTasks = *fc.MaxConcurrentTasks
@@ -504,6 +516,12 @@ func (c *Config) validate() error {
 	}
 	if c.PollInterval.D() < 15*time.Second {
 		add("poll_interval must be at least 15s")
+	}
+	if c.ThreadRefresh.D() < time.Minute {
+		add("thread_refresh must be at least 1m")
+	}
+	if c.GraphQLReserve < 0 || c.GraphQLReserve >= 5000 {
+		add("graphql_reserve must be between 0 and 4999")
 	}
 	if c.MaxConcurrentTasks < 1 {
 		add("max_concurrent_tasks must be >= 1")

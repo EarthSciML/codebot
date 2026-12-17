@@ -6,7 +6,9 @@
 # ---- daemon (global only) ----
 data_dir: /projects/illinois/eng/cee/ctessum/ctessum/codebot-data   # never /tmp
 github_user: ctessum-claude          # token from `gh auth token --user <this>`
-poll_interval: 90s
+poll_interval: 90s                   # stretched automatically to fit the GraphQL budget
+thread_refresh: 10m                  # refetch an unchanged PR's review threads this often
+graphql_reserve: 500                 # GraphQL points/hour left for other users of github_user
 max_concurrent_tasks: 4
 shutdown_grace: 60s
 log_level: info

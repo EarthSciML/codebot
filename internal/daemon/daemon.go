@@ -45,6 +45,10 @@ type Daemon struct {
 	wg       sync.WaitGroup
 	kick     chan struct{}
 	ci       map[string]*ciScan // repo -> CI speed check state (guarded by mu)
+
+	// pauseUntil holds off polling, even when kicked, while the GraphQL
+	// budget is used up. Only the Run goroutine touches it.
+	pauseUntil time.Time
 }
 
 // ciScan tracks one repo's periodic CI speed check: a scan of recently
@@ -68,6 +72,7 @@ type ciJob struct {
 
 // New returns a daemon for cfg.
 func New(cfg *config.Config, w *worker.Worker, st *store.Store, client *gh.Client, log *slog.Logger) *Daemon {
+	client.ThreadMaxAge = cfg.ThreadRefresh.D()
 	return &Daemon{
 		CfgPath: cfg.Path, W: w, Store: st, GH: client, Log: log, cfg: cfg,
 		busy:   map[string]string{},
@@ -163,6 +168,7 @@ func (d *Daemon) reload() {
 	d.cfg = cfg
 	d.mu.Unlock()
 	d.W.Cfg = cfg
+	d.GH.ThreadMaxAge = cfg.ThreadRefresh.D()
 	d.Log.Info("config reloaded", "repos", len(cfg.Repos))
 	select {
 	case d.kick <- struct{}{}:
@@ -187,13 +193,32 @@ type candidate struct {
 // started oldest-waiting first, so no repo or PR can hog the slots.
 func (d *Daemon) pass(ctx context.Context) time.Duration {
 	cfg := d.config()
+	if until := time.Until(d.pauseUntil); until > 0 {
+		return until
+	}
 	wait := cfg.PollInterval.D()
 	var cands []candidate
+	cost, remaining, resetAt := 0, -1, ""
 	for _, repo := range cfg.Repos {
 		if ctx.Err() != nil {
 			return wait
 		}
 		snap, rl, err := d.GH.Snapshot(ctx, repo.Owner, repo.Name)
+		cost += rl.Cost
+		if rl.ResetAt != "" {
+			remaining, resetAt = rl.Remaining, rl.ResetAt
+		}
+		if gh.IsRateLimited(err) {
+			// Retrying won't help until the window resets.
+			reset := time.Now().Add(5 * time.Minute)
+			if _, r, rerr := d.GH.GraphQLRateLimit(ctx); rerr == nil && r.After(time.Now()) {
+				reset = r
+			}
+			d.pauseUntil = reset.Add(5 * time.Second)
+			d.Log.Warn("GitHub GraphQL rate limit used up; pausing until it resets",
+				"repo", repo.FullName(), "resume_at", d.pauseUntil.Format(time.TimeOnly))
+			return time.Until(d.pauseUntil)
+		}
 		if err != nil {
 			d.Log.Error("snapshot failed", "repo", repo.FullName(), "err", err)
 			continue
@@ -206,11 +231,16 @@ func (d *Daemon) pass(ctx context.Context) time.Duration {
 				cands = append(cands, *c)
 			}
 		}
-		if rl.Remaining > 0 && rl.Remaining < 200 {
-			if reset, err := time.Parse(time.RFC3339, rl.ResetAt); err == nil && time.Until(reset) > wait {
-				wait = time.Until(reset) + 5*time.Second
-				d.Log.Warn("GitHub rate limit low; slowing down", "remaining", rl.Remaining, "next_pass_in", wait.Round(time.Second))
-			}
+	}
+	if reset, err := time.Parse(time.RFC3339, resetAt); err == nil && remaining >= 0 {
+		paced, pause := paceWait(wait, cost, remaining, time.Until(reset), cfg.GraphQLReserve)
+		if pause {
+			d.pauseUntil = time.Now().Add(paced)
+		}
+		if paced > wait {
+			d.Log.Warn("GitHub GraphQL budget low; slowing down", "remaining", remaining, "pass_cost", cost,
+				"reserve", cfg.GraphQLReserve, "next_pass_in", paced.Round(time.Second))
+			wait = paced
 		}
 	}
 
@@ -239,6 +269,24 @@ func (d *Daemon) pass(ctx context.Context) time.Duration {
 		}
 	}
 	return wait
+}
+
+// paceWait spreads the GraphQL points left in this window, minus reserve,
+// over the time until it resets, assuming each pass costs about cost. It
+// returns the wait before the next pass (never less than poll), and pause
+// when not even one more pass fits, so the wait lasts until the reset.
+func paceWait(poll time.Duration, cost, remaining int, untilReset time.Duration, reserve int) (time.Duration, bool) {
+	if cost <= 0 || untilReset <= 0 {
+		return poll, false
+	}
+	usable := remaining - reserve
+	if usable < cost {
+		return untilReset + 5*time.Second, true
+	}
+	if spread := untilReset / time.Duration(usable/cost); spread > poll {
+		return spread, false
+	}
+	return poll, false
 }
 
 // sortCandidates orders by time waiting, then by time since the PR last had
@@ -331,6 +379,7 @@ func (d *Daemon) startOrQueue(ctx context.Context, c candidate) error {
 			idle := len(d.busy) == 0
 			d.mu.Unlock()
 			<-d.sem
+			d.GH.ForgetThreads(c.repo.FullName(), c.in.PR.Number) // the task may have replied to or resolved threads
 			d.wg.Done()
 			if idle && d.draining.Load() {
 				d.Log.Info("drained: no tasks running")

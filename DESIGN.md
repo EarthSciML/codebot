@@ -44,10 +44,19 @@ this table is hardcoded; the table lists the *default* values.
                                   codex exec (sandboxed, no GH token)
 ```
 
-* **Poller** (every `poll_interval`, default 90 s): for each repo, one GraphQL query fetches
-  open PRs with head SHA, base SHA, `mergeable`, labels, review threads (`isResolved`,
-  author, author association), and the check-suite/status rollup for the head commit.
-  Uses conditional requests / ETags to stay well under rate limits.
+* **Poller** (every `poll_interval`, default 90 s): for each repo, one GraphQL query lists
+  open PRs with `updatedAt`, head SHA, base SHA, `mergeable`, labels and the check
+  rollup for the head commit (1 point a page of 20). Review threads (`isResolved`, the
+  opening comment and the last 20, with author and association) come from a second query
+  per PR (2 points), made only when the PR's `updatedAt` changed, when its cached threads
+  are older than `thread_refresh` (default 10 m; resolving a thread may not bump
+  `updatedAt`), or after codebot ran a task on it.
+* **GraphQL budget.** The account has 5,000 points an hour, shared with anything else using
+  `github_user`. After each pass the daemon spreads the points left, minus
+  `graphql_reserve` (default 500), over the time until the window resets, stretching the
+  wait beyond `poll_interval` when needed. When GitHub refuses a query for rate limiting,
+  polling pauses until the reset (read from the free `/rate_limit` endpoint), even when a
+  finished task would normally trigger an immediate pass.
 * **Reconciler**: a pure function `(PR snapshot, stored state) → next action`. It is
   level-triggered, not event-triggered, so a restart or a missed poll is harmless; it just
   recomputes. Labels are also *derived* from state every loop, so they self-heal.
@@ -235,7 +244,9 @@ re-read on SIGHUP. `codebot config show owner/repo` prints the effective merged 
 # ---- daemon (global only) ----
 data_dir: /projects/illinois/eng/cee/ctessum/ctessum/codebot-data   # never /tmp
 github_user: ctessum-claude          # token taken from `gh auth token --user <this>`
-poll_interval: 90s
+poll_interval: 90s                   # stretched automatically to fit the GraphQL budget
+thread_refresh: 10m                  # refetch an unchanged PR's review threads this often
+graphql_reserve: 500                 # GraphQL points/hour left for other users of github_user
 max_concurrent_tasks: 4
 shutdown_grace: 60s                  # time for codex children to exit on SIGTERM
 log_level: info
@@ -316,7 +327,7 @@ codebot unstick owner/repo#12
 
 cmd/codebot/          main, CLI
 internal/config/      YAML + defaults
-internal/gh/          GraphQL snapshot query, REST writes (reviews, labels, replies, resolve)
+internal/gh/          GraphQL snapshot + cached thread queries, REST writes (reviews, labels, replies, resolve)
 internal/store/       SQLite
 internal/reconcile/   snapshot+state → action (pure, table-tested)
 internal/worker/      task runners, concurrency semaphore, per-PR lock
