@@ -130,3 +130,28 @@ func (c *Client) CreateIssue(ctx context.Context, owner, name, title, body strin
 		map[string]string{"title": title, "body": body}, &is)
 	return is, err
 }
+
+// EmptyCommit adds a commit with parent's tree on top of branch, moving the
+// branch only if it still points at parent (a fast-forward; never forced).
+func (c *Client) EmptyCommit(ctx context.Context, owner, name, branch, parent, message string) (string, error) {
+	var pc struct {
+		Tree struct {
+			SHA string `json:"sha"`
+		} `json:"tree"`
+	}
+	if err := c.REST(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/git/commits/%s", owner, name, parent), nil, &pc); err != nil {
+		return "", err
+	}
+	var nc struct {
+		SHA string `json:"sha"`
+	}
+	body := map[string]any{"message": message, "tree": pc.Tree.SHA, "parents": []string{parent}}
+	if err := c.REST(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/git/commits", owner, name), body, &nc); err != nil {
+		return "", err
+	}
+	ref := fmt.Sprintf("/repos/%s/%s/git/refs/heads/%s", owner, name, branch)
+	if err := c.REST(ctx, http.MethodPatch, ref, map[string]any{"sha": nc.SHA, "force": false}, nil); err != nil {
+		return "", err
+	}
+	return nc.SHA, nil
+}

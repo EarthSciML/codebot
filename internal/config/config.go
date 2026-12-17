@@ -120,10 +120,14 @@ type Review struct {
 }
 
 type CI struct {
-	FixFailures    bool     `yaml:"fix_failures"`
-	IgnoreChecks   []string `yaml:"ignore_checks"`   // regexes
-	RequiredChecks []string `yaml:"required_checks"` // regexes; empty = all reported
-	LogTailLines   int      `yaml:"log_tail_lines"`
+	FixFailures bool `yaml:"fix_failures"`
+	// SkipDuringReview marks codebot's review-fix commits [skip ci], so CI
+	// doesn't start and get cancelled on every review round, and pushes one
+	// empty commit to run CI once the reviews are done.
+	SkipDuringReview bool     `yaml:"skip_during_review"`
+	IgnoreChecks     []string `yaml:"ignore_checks"`   // regexes
+	RequiredChecks   []string `yaml:"required_checks"` // regexes; empty = all reported
+	LogTailLines     int      `yaml:"log_tail_lines"`
 }
 
 type Conflicts struct {

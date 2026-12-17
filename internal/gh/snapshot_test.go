@@ -141,3 +141,39 @@ func TestIsRateLimited(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyCommit(t *testing.T) {
+	var calls []string
+	var patch map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		switch {
+		case r.Method == http.MethodGet:
+			fmt.Fprint(w, `{"tree":{"sha":"tree1"}}`)
+		case r.Method == http.MethodPost:
+			var body map[string]any
+			json.NewDecoder(r.Body).Decode(&body)
+			if body["tree"] != "tree1" || body["parents"].([]any)[0] != "parent1" {
+				t.Errorf("commit body = %v", body)
+			}
+			fmt.Fprint(w, `{"sha":"new1"}`)
+		case r.Method == http.MethodPatch:
+			json.NewDecoder(r.Body).Decode(&patch)
+			fmt.Fprint(w, `{}`)
+		}
+	}))
+	defer srv.Close()
+	c := New("tok")
+	c.baseURL = srv.URL
+	sha, err := c.EmptyCommit(t.Context(), "o", "r", "feat/x", "parent1", "msg")
+	if err != nil || sha != "new1" {
+		t.Fatalf("EmptyCommit = %q, %v", sha, err)
+	}
+	want := []string{"GET /repos/o/r/git/commits/parent1", "POST /repos/o/r/git/commits", "PATCH /repos/o/r/git/refs/heads/feat/x"}
+	if strings.Join(calls, "|") != strings.Join(want, "|") {
+		t.Errorf("calls = %v", calls)
+	}
+	if patch["sha"] != "new1" || patch["force"] != false {
+		t.Errorf("ref update = %v, want a fast-forward to new1", patch)
+	}
+}

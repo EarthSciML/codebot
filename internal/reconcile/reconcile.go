@@ -32,6 +32,7 @@ const (
 	ActResolveConflicts Action = "resolve-conflicts"
 	ActApprove          Action = "approve"    // add the approved label
 	ActMarkStuck        Action = "mark-stuck" // mark one track stuck: label + comment
+	ActRunCI            Action = "run-ci"     // push an empty commit to run CI held back during review
 )
 
 // IsTask reports whether the action starts a codex task.
@@ -259,6 +260,16 @@ func decide(in Input) Decision {
 		}
 	}
 
+	// 3b. CI was held back ([skip ci]) while codebot reviewed; the reviews are
+	// done (or stuck), so start it on the final code.
+	if ciHeld(in) {
+		if !canPush {
+			return wait("CI held back by codebot's [skip ci] commit; bot cannot push to this PR")
+		}
+		d.Action, d.Reason = ActRunCI, "reviews finished; run the CI that was held back during review"
+		return d
+	}
+
 	// 4. CI.
 	if len(failed) > 0 {
 		sig := ciSignature(failed)
@@ -363,6 +374,17 @@ func canPushPR(in Input) bool {
 		return true // the bot's own fork
 	}
 	return pr.MaintainerCanModify && in.Perm.CanPush()
+}
+
+// SkipCIMarker in a commit message stops GitHub Actions from running push
+// and pull_request workflows for that commit.
+const SkipCIMarker = "[skip ci]"
+
+// ciHeld reports whether the PR head is a codebot commit that skipped CI, so
+// CI hasn't run on the head yet. A human's [skip ci] is left alone.
+func ciHeld(in Input) bool {
+	h := in.PR.Head
+	return in.Policy.CI.SkipDuringReview && h.HasTrailer(in.Policy.Commit.Trailer) && strings.Contains(h.Message, SkipCIMarker)
 }
 
 // maintainerReplied reports whether a thread's last comment is a reply from

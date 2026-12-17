@@ -50,6 +50,14 @@ bin/codebot once -no-post -pr owner/repo#123     # run codex for that PR but cha
 Logs go to `<data_dir>/logs/codebot.log`; each task's prompt, codex transcript and diff are in
 `<data_dir>/tasks/<id>/`.
 
+## CI during reviews
+
+Codebot's review-fix commits are marked `[skip ci]`, so CI doesn't start and get cancelled on
+every review round. When the reviews are done (or stuck), codebot pushes an empty commit,
+"Run CI after codebot's review", and then fixes CI failures as usual. Turn this off with
+`ci.skip_during_review: false`. Merge such PRs with a merge commit or rebase: a squash merge's
+default message lists every commit message, so it would skip CI on the base branch too.
+
 ## Labels
 
 | Label | Meaning |

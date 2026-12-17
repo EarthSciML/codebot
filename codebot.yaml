@@ -36,6 +36,7 @@ defaults:
     max_inline_comments: 50
   ci:
     fix_failures: true
+    skip_during_review: true                  # [skip ci] on review-fix commits; one CI run when reviews finish
     ignore_checks: []                         # regexes of check names never chased
     required_checks: []                       # regexes; empty = all reported checks
     log_tail_lines: 400

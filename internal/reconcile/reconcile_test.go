@@ -574,3 +574,44 @@ func TestIndependentStuckTracks(t *testing.T) {
 		})
 	}
 }
+
+func TestRunHeldCI(t *testing.T) {
+	trailer := policy().Commit.Trailer
+	held := func(in *Input) {
+		in.Policy.CI.SkipDuringReview = true
+		in.PR.Head.Message = "fix: x\n\n" + SkipCIMarker + " (codebot runs CI later)\n\n" + trailer + ": 12"
+		in.PR.Checks = nil // Actions didn't run
+	}
+	cases := []struct {
+		name string
+		in   Input
+		want Action
+	}{
+		{"reviews done: run the held CI", input(held), ActRunCI},
+		{"held commit not reviewed yet", input(held, func(in *Input) { in.State.LastReviewedSHA = "older" }), ActReview},
+		{"review findings left to fix", input(held, func(in *Input) {
+			in.PR.Threads = []model.Thread{botFinding("T1", "blocking")}
+		}), ActFixReview},
+		{"review stuck: still run CI", input(held, func(in *Input) {
+			in.State.StuckReason = "not improving"
+			in.PR.Labels = []string{"bot review stuck"}
+		}), ActRunCI},
+		{"a human's [skip ci] is respected", input(held, func(in *Input) {
+			in.PR.Head.Message = "docs " + SkipCIMarker
+		}), ActApprove}, // as for any PR without checks; codebot doesn't start CI
+		{"setting off", input(held, func(in *Input) { in.Policy.CI.SkipDuringReview = false }), ActApprove},
+		{"cannot push", input(held, func(in *Input) {
+			in.PR.IsCrossRepo, in.PR.HeadOwner, in.PR.MaintainerCanModify = true, "someone", false
+			in.Policy.Scope.ForkOwnerAllowlist = append(in.Policy.Scope.ForkOwnerAllowlist, "someone")
+		}), ActWait},
+		{"conflicts come first", input(held, func(in *Input) { in.PR.Mergeable = model.Conflicting }), ActResolveConflicts},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := Decide(tc.in)
+			if d.Action != tc.want {
+				t.Errorf("action = %s (%s), want %s", d.Action, d.Reason, tc.want)
+			}
+		})
+	}
+}

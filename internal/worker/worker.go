@@ -108,6 +108,8 @@ func (w *Worker) Act(ctx context.Context, repo config.Repo, perm model.Permissio
 	switch {
 	case d.Action == reconcile.ActApprove:
 		log.Info("approved", "head", pr.Head.OID)
+	case d.Action == reconcile.ActRunCI:
+		return w.runHeldCI(ctx, repo, pr, d.State, log)
 	case d.Action.IsTask():
 		return w.runTask(ctx, repo, in, d, opt, log)
 	}
@@ -350,4 +352,27 @@ func (w *Worker) forget(repo config.Repo, number int) error {
 		return err
 	}
 	return w.Store.ResetFailures(repo.FullName(), number)
+}
+
+// runHeldCI pushes an empty commit on top of a codebot [skip ci] head, so CI
+// runs once on the reviewed code. The commit counts as reviewed: it changes
+// nothing.
+func (w *Worker) runHeldCI(ctx context.Context, repo config.Repo, pr model.PR, st store.PRState, log *slog.Logger) error {
+	owner, name := repo.Owner, repo.Name
+	if pr.HeadRepo != "" {
+		owner, name, _ = strings.Cut(pr.HeadRepo, "/")
+	}
+	msg := "Run CI after codebot's review\n\n" +
+		"Codebot skipped CI on its review-fix commits while it reviewed this PR. " +
+		"This empty commit runs CI on the reviewed code." + trailer(repo.Policy, 0)
+	sha, err := w.GH.EmptyCommit(ctx, owner, name, pr.HeadRef, pr.Head.OID, msg)
+	if err != nil {
+		return fmt.Errorf("pushing the commit that runs CI: %w", err)
+	}
+	if st.LastReviewedSHA == pr.Head.OID {
+		st.LastReviewedSHA = sha
+	}
+	st.LastSeenHead = sha
+	log.Info("pushed an empty commit to run CI held back during review", "commit", sha)
+	return w.Store.SavePR(st)
 }

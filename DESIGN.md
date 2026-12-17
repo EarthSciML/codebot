@@ -76,6 +76,9 @@ already has a task running.
 4. **Unreviewed commits** (`head_sha != last_reviewed_sha`) → `review` task
    (label `bot reviewing` while it runs).
 5. **Unresolved actionable threads** (bot's own, or human with write access) → `fix-review` task.
+5b. **CI held back during review** (`ci.skip_during_review`: the head is a codebot commit marked
+   `[skip ci]`, and the review is done or stuck) → `run-ci`: push an empty commit via the API
+   (fast-forward only), recorded as reviewed.
 6. **Failed checks on head** (completed with failure/timed_out/cancelled) → `fix-ci` task.
 7. **Checks pending** → wait.
 8. **Everything green, all threads resolved, head reviewed** → add `bot approved`.
@@ -196,6 +199,14 @@ stuck label to stop that kind of work.
   codebot resolves the thread) or `deferred` (codebot opens a follow-up issue and resolves the
   thread). Both require a maintainer in the thread.
 
+**CI during review.** With `ci.skip_during_review`, fix-review commits carry `[skip ci]`, so
+Actions doesn't start a run that the next review round would cancel. GitHub then reports no
+Actions checks for that head, so required checks show as expected, never as passed. Once the
+review track has no work left (or is stuck), step 5b starts CI with one empty commit, and CI
+fixing proceeds as usual. Fix-ci and resolve-conflicts commits don't skip CI. Caveat: a squash
+merge with the default commit-list message would carry `[skip ci]` onto the base branch; a merge
+commit (titled with the PR) or rebase merge doesn't.
+
 **CI track.** `max_ci_attempts` (default 3) per PR; also stuck if the same checks fail again
 after a fix attempt (`stuck_on_repeated_ci_signature`), or codex says `needs_human`.
 
@@ -272,6 +283,7 @@ defaults:
     max_inline_comments: 50
   ci:
     fix_failures: true
+    skip_during_review: true                  # [skip ci] on fix-review commits; one CI run after review
     ignore_checks: []                         # check names never chased (regex)
     required_checks: []                       # empty = all reported checks must pass
     log_tail_lines: 400
