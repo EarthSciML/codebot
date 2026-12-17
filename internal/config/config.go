@@ -151,7 +151,7 @@ type CISpeed struct {
 type Limits struct {
 	// MaxRounds is an optional backstop on review→fix cycles since the last
 	// human push; 0 = none. Normally each review after the first decides
-	// whether the process is converging (see review.md).
+	// whether the process is improving the PR (see review.md).
 	MaxRounds                  int      `yaml:"max_rounds"`
 	MaxCIAttempts              int      `yaml:"max_ci_attempts"`
 	MaxConflictAttempts        int      `yaml:"max_conflict_attempts"`

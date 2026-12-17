@@ -63,9 +63,8 @@ Logs go to `<data_dir>/logs/codebot.log`; each task's prompt, codex transcript a
 | `bot conflicts stuck` | Codebot stopped resolving merge conflicts; clears itself once the conflict is gone |
 
 Each stuck label stops only its own kind of work; codebot keeps working on the rest. Push a commit
-or remove the label to retry. Every review after the first judges whether the review process is
-converging toward production-ready code with a reasonable number of added lines; if not, the review
-is stuck.
+or remove the label to retry. Every review after the first judges whether the review process has
+improved the PR overall; if not, the review is stuck.
 
 Add `bot skip` to a PR to make codebot ignore it.
 

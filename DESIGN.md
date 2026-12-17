@@ -168,19 +168,16 @@ On stuck: add the track's label, post a comment saying why and how to restart, s
 stuck label to stop that kind of work.
 
 **Review track.**
-* Convergence: every review after the first since the last human push (round ≥ 2) returns a
-  `convergence` verdict. The reviewer gets codebot's earlier findings on the PR (round,
+* Improvement: every review after the first since the last human push (round ≥ 2) returns an
+  `improving` verdict. The reviewer gets codebot's earlier findings on the PR (round,
   severity, title, outcome) and the PR-wide lines added by codebot vs humans, and judges
-  whether the review process seems to be converging toward production-ready code with a
-  reasonable number of lines added. `not_converging` marks the review stuck, with the
-  explanation. This replaces fixed round and line limits.
+  whether the review process has improved the PR overall. `not_improving` marks the review
+  stuck, with the explanation. This replaces fixed round and line limits.
 * `limits.max_rounds` (default 0 = off) and the growth cap `limits.max_bot_line_ratio`
   (default 0 = off) remain as optional backstops.
 * `review.later_round_blocking_severities`: findings from rounds after the first (stored in
   each finding as `<!-- codebot:round=N -->`) block only if their severity is listed; the rest
   are advisory.
-* The review also returns a `fix_assessment` of codebot's own fix commits (improvement / mixed /
-  regression), shown in the review body as context; it no longer stops the PR by itself.
 * Prompts push fixes to be minimal: decline findings that need implausible inputs, mark
   `needs_human` when the smallest fix is substantial, and self-review the diff for regressions.
 * Threads codebot declined or flagged `needs_human` stay unresolved and mark the review stuck.

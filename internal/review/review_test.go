@@ -132,34 +132,25 @@ func TestBuildLaterRoundAdvisory(t *testing.T) {
 	}
 }
 
-func TestBuildFixAssessment(t *testing.T) {
+func TestBuildImproving(t *testing.T) {
 	pol := config.BuiltinPolicy().Review
-	out := Output{Summary: "s", FixAssessment: FixAssessment{Verdict: "regression", Explanation: "It broke X."}}
-	p := Build(out, Commentable{}, BuildParams{HeadSHA: "h", Policy: pol})
+	out := Output{Summary: "s", Improving: Improvement{Verdict: "not_improving", Explanation: "Round 4 undid round 2."}}
+	p := Build(out, Commentable{}, BuildParams{HeadSHA: "h", Policy: pol, Round: 4})
 	if !strings.Contains(p.Body, "[Codebot](https://github.com/EarthSciML/codebot) adversarial review") {
 		t.Errorf("header missing link: %s", p.Body)
 	}
-	if !strings.Contains(p.Body, "⚠️ regression. It broke X.") {
+	if !strings.Contains(p.Body, "🛑 not improving the PR") || !strings.Contains(p.Body, "Round 4 undid round 2.") {
 		t.Errorf("body missing verdict: %s", p.Body)
 	}
-	out.FixAssessment.Verdict = "not_applicable"
-	if p := Build(out, Commentable{}, BuildParams{HeadSHA: "h", Policy: pol}); strings.Contains(p.Body, "fix commits") {
-		t.Errorf("not_applicable should be omitted: %s", p.Body)
+	out.Improving.Verdict = "improving"
+	if p := Build(out, Commentable{}, BuildParams{HeadSHA: "h", Policy: pol, Round: 2}); !strings.Contains(p.Body, "✅ improving the PR") {
+		t.Errorf("body missing improving verdict: %s", p.Body)
 	}
-}
-
-func TestBuildConvergence(t *testing.T) {
-	pol := config.BuiltinPolicy().Review
-	out := Output{Summary: "s", Convergence: Convergence{Verdict: "not_converging", Explanation: "Round 4 found as much as round 2."}}
-	p := Build(out, Commentable{}, BuildParams{HeadSHA: "h", Policy: pol, Round: 4})
-	if !strings.Contains(p.Body, "🛑 not converging") || !strings.Contains(p.Body, "Round 4 found as much") {
-		t.Errorf("body missing convergence: %s", p.Body)
-	}
-	out.Convergence.Verdict = "not_applicable"
+	out.Improving.Verdict = "not_applicable"
 	if p := Build(out, Commentable{}, BuildParams{HeadSHA: "h", Policy: pol}); strings.Contains(p.Body, "Review process") {
 		t.Errorf("not_applicable should be omitted: %s", p.Body)
 	}
-	if req := Schema()["required"].([]string); !slices.Contains(req, "convergence") {
+	if req := Schema()["required"].([]string); !slices.Contains(req, "improving") || slices.Contains(req, "fix_assessment") {
 		t.Errorf("schema required = %v", req)
 	}
 }

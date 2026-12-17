@@ -48,20 +48,18 @@ func TestBuiltinPromptsRender(t *testing.T) {
 }
 
 func TestPromptVariants(t *testing.T) {
-	rv := reviewPromptData{Repo: "o/r", Number: 1, Incremental: true, SinceSHA: "old", HeadSHA: "new",
-		BotCommits: []string{"abc1234 fix: a", "def5678 fix: b"}, BotLines: 120, HumanLines: 3}
+	rv := reviewPromptData{Repo: "o/r", Number: 1, Incremental: true, SinceSHA: "old", HeadSHA: "new"}
 	out, err := prompts.Render("", config.TaskReview, rv)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, w := range []string{"- abc1234 fix: a\n- def5678 fix: b", "added 120 lines", "better than\nit was at old", "Calibrate to realistic use"} {
+	for _, w := range []string{"git diff old new", "Calibrate to realistic use"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("review prompt missing %q", w)
 		}
 	}
-	rv.BotCommits = nil
-	if out, _ = prompts.Render("", config.TaskReview, rv); !strings.Contains(out, "verdict `not_applicable`") {
-		t.Error("review prompt without bot commits should ask for not_applicable")
+	if strings.Contains(out, "fix_assessment") {
+		t.Error("review prompt should no longer ask for fix_assessment")
 	}
 	fx := fixPromptData{Repo: "o/r", Number: 1, LineBudget: -1}
 	if out, _ = prompts.Render("", config.TaskFixReview, fx); strings.Contains(out, "Line budget") || !strings.Contains(out, "smallest change") {
@@ -103,7 +101,7 @@ func TestFollowUpHelpers(t *testing.T) {
 	}
 }
 
-func TestConvergencePrompt(t *testing.T) {
+func TestImprovingPrompt(t *testing.T) {
 	rv := reviewPromptData{Repo: "o/r", Number: 1, Round: 3, PRBotLines: 400, PRHumanLines: 120, PRBotCommits: 2,
 		History: []string{"round 1 [blocking] Off by one — resolved, fixed"}}
 	out, err := prompts.Render("", config.TaskReview, rv)
@@ -111,14 +109,14 @@ func TestConvergencePrompt(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, w := range []string{"review round 3", "- round 1 [blocking] Off by one — resolved, fixed",
-		"2 commit(s) have added 400 lines", "added 120.", "`not_converging`"} {
+		"2 commit(s) have added 400 lines", "added 120.", "`not_improving`"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("review prompt missing %q", w)
 		}
 	}
 	rv.Round = 1
-	if out, _ = prompts.Render("", config.TaskReview, rv); !strings.Contains(out, "Set `convergence` to verdict `not_applicable`") {
-		t.Error("first review should not ask about convergence")
+	if out, _ = prompts.Render("", config.TaskReview, rv); !strings.Contains(out, "Set `improving` to verdict `not_applicable`") {
+		t.Error("first review should not ask whether the review process is improving the PR")
 	}
 }
 

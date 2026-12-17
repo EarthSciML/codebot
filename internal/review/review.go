@@ -21,27 +21,19 @@ type Finding struct {
 	Body     string `json:"body"`
 }
 
-// FixAssessment is the reviewer's verdict on codebot's own fix commits in
-// an incremental review.
-type FixAssessment struct {
-	Verdict     string `json:"verdict"` // not_applicable | improvement | mixed | regression
-	Explanation string `json:"explanation"`
-}
-
-// Convergence is the reviewer's judgment, in reviews after the first,
-// whether the review→fix process is heading toward production-ready code
-// with a reasonable number of added lines. not_converging stops the review.
-type Convergence struct {
-	Verdict     string `json:"verdict"` // not_applicable | converging | not_converging
+// Improvement is the reviewer's judgment, in reviews after the first,
+// whether the review→fix process has improved the PR overall.
+// not_improving stops the review.
+type Improvement struct {
+	Verdict     string `json:"verdict"` // not_applicable | improving | not_improving
 	Explanation string `json:"explanation"`
 }
 
 // Output is codex's final message for a review task.
 type Output struct {
-	Summary       string        `json:"summary"`
-	Findings      []Finding     `json:"findings"`
-	FixAssessment FixAssessment `json:"fix_assessment"`
-	Convergence   Convergence   `json:"convergence"`
+	Summary   string      `json:"summary"`
+	Findings  []Finding   `json:"findings"`
+	Improving Improvement `json:"improving"`
 }
 
 // Schema is the JSON schema given to codex --output-schema.
@@ -51,24 +43,15 @@ func Schema() map[string]any {
 	return map[string]any{
 		"type":                 "object",
 		"additionalProperties": false,
-		"required":             []string{"summary", "findings", "fix_assessment", "convergence"},
+		"required":             []string{"summary", "findings", "improving"},
 		"properties": map[string]any{
 			"summary": map[string]any{"type": "string"},
-			"fix_assessment": map[string]any{
+			"improving": map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"required":             []string{"verdict", "explanation"},
 				"properties": map[string]any{
-					"verdict":     map[string]any{"type": "string", "enum": []string{"not_applicable", "improvement", "mixed", "regression"}},
-					"explanation": map[string]any{"type": "string"},
-				},
-			},
-			"convergence": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"required":             []string{"verdict", "explanation"},
-				"properties": map[string]any{
-					"verdict":     map[string]any{"type": "string", "enum": []string{"not_applicable", "converging", "not_converging"}},
+					"verdict":     map[string]any{"type": "string", "enum": []string{"not_applicable", "improving", "not_improving"}},
 					"explanation": map[string]any{"type": "string"},
 				},
 			},
@@ -277,15 +260,11 @@ func Build(out Output, diff Commentable, p BuildParams) Payload {
 			fmt.Fprintf(&b, "Codebot will fix the %d that block approval; the rest are advisory in review round %d.\n", blocking, p.Round)
 		}
 	}
-	if fa := out.FixAssessment; fa.Verdict != "" && fa.Verdict != "not_applicable" {
-		icon := map[string]string{"improvement": "✅", "mixed": "⚖️", "regression": "⚠️"}[fa.Verdict]
-		fmt.Fprintf(&b, "\n**Codebot's own fix commits since the last review:** %s %s. %s\n", icon, fa.Verdict, strings.TrimSpace(fa.Explanation))
-	}
-	switch cv := out.Convergence; cv.Verdict {
-	case "converging":
-		fmt.Fprintf(&b, "\n**Review process:** 📉 converging. %s\n", strings.TrimSpace(cv.Explanation))
-	case "not_converging":
-		fmt.Fprintf(&b, "\n**Review process:** 🛑 not converging, so codebot stops reviewing and fixing this PR. %s\n", strings.TrimSpace(cv.Explanation))
+	switch iv := out.Improving; iv.Verdict {
+	case "improving":
+		fmt.Fprintf(&b, "\n**Review process:** ✅ improving the PR. %s\n", strings.TrimSpace(iv.Explanation))
+	case "not_improving":
+		fmt.Fprintf(&b, "\n**Review process:** 🛑 not improving the PR, so codebot stops reviewing and fixing it. %s\n", strings.TrimSpace(iv.Explanation))
 	}
 	if len(overflow) > 0 {
 		b.WriteString("\n#### Findings that could not be posted inline\n\n")

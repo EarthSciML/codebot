@@ -48,31 +48,13 @@ which can include arrays with millions of grid cells, but should not include doc
 large numbers of operations (unless the documents are poorly written).
 Don't ask for generality the code doesn't need.
 
-{{if .BotCommits -}}
-## Codebot's own fix commits
-
-Some of the new commits were written by codebot, the bot that runs you, to fix earlier review findings:
-{{range .BotCommits}}
-- {{.}}
-{{- end}}
-
-They added {{.BotLines}} lines (human commits in this range added {{.HumanLines}}). Besides reporting
-findings, judge in `fix_assessment` whether these fix commits, taken together, left the code better than
-it was at {{.SinceSHA}}. Weigh the problems they fixed against any regressions, new bugs, complexity and
-performance costs they introduced, including findings you are reporting now. `verdict` is `improvement`,
-`mixed`, or `regression` (the code would be better off with them reverted); `explanation` is 1–3
-concrete sentences.
-{{- else -}}
-Set `fix_assessment` to verdict `not_applicable` with an empty explanation.
-{{- end}}
-
 {{if gt .Round 1 -}}
-## Is the review process converging?
+## Is the review process improving this PR?
 
 This is review round {{.Round}} on this PR since a human last pushed; each earlier round was followed
 by a codebot fix round. Each round, codebot fixes the blocking findings and you review the fixes.
 That process should end in production-ready code. It goes wrong when each fix brings new problems
-of similar weight, when fixes keep growing the code, or when the findings chase ever more obscure
+of similar weight or when the findings chase ever more obscure
 cases in code the fixes themselves added.
 
 Codebot's earlier findings on this PR, oldest first:
@@ -85,15 +67,14 @@ Codebot's earlier findings on this PR, oldest first:
 Across the whole PR, codebot's {{.PRBotCommits}} commit(s) have added {{.PRBotLines}} lines; human
 commits added {{.PRHumanLines}}.
 
-Judge in `convergence` whether the review process seems to be converging toward production-ready code
-with a reasonable number of lines added, taking into account your findings in this round and their
-weight compared to earlier rounds. `verdict` is `converging` (the remaining problems are getting fewer
-or smaller, and another fix round is likely to leave the PR ready), or `not_converging` (codebot should
-stop and hand the PR to a human: findings aren't shrinking, fixes keep introducing comparable problems,
-or the added code is out of proportion to what the PR set out to do). `explanation` is 1–3 concrete
+Judge in `improving` whether the review process has improved the PR overall or not,
+taking into account your findings in this round and their
+weight compared to earlier rounds. `verdict` is `improving` (the reviews have improved the PR)
+or `not_improving` (codebot should stop and hand the PR to a human as the review process has made the PR worse).
+`explanation` is 1–3 concrete
 sentences for the maintainer, citing the rounds and line counts that drove the decision.
 {{- else -}}
-Set `convergence` to verdict `not_applicable` with an empty explanation.
+Set `improving` to verdict `not_applicable` with an empty explanation.
 {{- end}}
 
 ## Output

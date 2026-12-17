@@ -20,13 +20,12 @@ import (
 
 // ReviewResult is the outcome of a review task.
 type ReviewResult struct {
-	Fix         review.FixAssessment
-	Convergence review.Convergence
-	Findings    int
-	Posted      bool
-	ReviewURL   string
-	Payload     review.Payload
-	TaskDir     string
+	Improving review.Improvement
+	Findings  int
+	Posted    bool
+	ReviewURL string
+	Payload   review.Payload
+	TaskDir   string
 }
 
 type reviewPromptData struct {
@@ -36,9 +35,7 @@ type reviewPromptData struct {
 	SinceSHA                              string
 	FullDiffPath, IncrementalDiffPath     string
 	ContextPath                           string
-	BotCommits                            []string // codebot fix commits among the new commits
-	BotLines, HumanLines                  int      // lines added by them / by humans in the new commits
-	// Convergence check (reviews after the first since the last human push).
+	// Improvement check (reviews after the first since the last human push).
 	Round                    int
 	History                  []string // earlier findings: "round N [severity] title — status"
 	PRBotLines, PRHumanLines int      // lines added by codebot / humans across the whole PR
@@ -98,11 +95,6 @@ func (w *Worker) Review(ctx context.Context, repo config.Repo, pr model.PR, last
 		merges, _ := wt.Git(ctx, "rev-list", "--merges", lastReviewed+".."+head)
 		data.Incremental, data.SinceSHA, data.IsMerge = true, lastReviewed, merges != ""
 		data.IncrementalDiffPath = filepath.Join(wt.TaskDir, "incremental.diff")
-		if cl, err := wt.LinesByAuthor(ctx, lastReviewed, head, pol.Commit.Trailer); err == nil {
-			data.BotCommits, data.BotLines, data.HumanLines = cl.BotCommits, cl.BotAdded, cl.HumanAdded
-		} else {
-			w.Log.Warn("counting commit lines", "err", err)
-		}
 		if err := os.WriteFile(data.IncrementalDiffPath, []byte(inc+"\n"), 0o644); err != nil {
 			return nil, err
 		}
@@ -143,14 +135,10 @@ func (w *Worker) Review(ctx context.Context, repo config.Repo, pr model.PR, last
 		}
 	}
 	res.Findings = len(out.Findings)
-	if len(data.BotCommits) == 0 {
-		out.FixAssessment = review.FixAssessment{Verdict: "not_applicable"}
-	}
-	res.Fix = out.FixAssessment
 	if round <= 1 {
-		out.Convergence = review.Convergence{Verdict: "not_applicable"}
+		out.Improving = review.Improvement{Verdict: "not_applicable"}
 	}
-	res.Convergence = out.Convergence
+	res.Improving = out.Improving
 	w.Log.Info("codex review finished", "pr", prRef(repo, pr), "task", taskID, "findings", res.Findings, "took", cr.Duration.Round(1e9))
 
 	res.Payload = review.Build(out, review.ParseDiff(fullDiff), review.BuildParams{

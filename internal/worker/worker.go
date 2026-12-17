@@ -147,13 +147,12 @@ func (w *Worker) runTask(ctx context.Context, repo config.Repo, in reconcile.Inp
 		if res, err = w.Review(ctx, repo, pr, st.LastReviewedSHA, st.Rounds+1, taskID, post); err == nil {
 			result = fmt.Sprintf(`{"findings":%d,"posted":%v,"url":%q,"dir":%q}`, res.Findings, res.Posted, res.ReviewURL, res.TaskDir)
 			log.Info("review done", "findings", res.Findings, "posted", res.Posted, "url", res.ReviewURL,
-				"fix_verdict", res.Fix.Verdict, "convergence", res.Convergence.Verdict, "dir", res.TaskDir)
+				"improving", res.Improving.Verdict, "dir", res.TaskDir)
 			if post {
 				st.LastReviewedSHA = pr.Head.OID
-				if res.Convergence.Verdict == "not_converging" {
-					stuckReason = fmt.Sprintf("the reviewer judged that the review process is not converging toward "+
-						"production-ready code with a reasonable number of added lines ([review](%s)): %s",
-						res.ReviewURL, strings.TrimSpace(res.Convergence.Explanation))
+				if res.Improving.Verdict == "not_improving" {
+					stuckReason = fmt.Sprintf("the reviewer judged that the review process is not improving this PR ([review](%s)): %s",
+						res.ReviewURL, strings.TrimSpace(res.Improving.Explanation))
 				}
 			}
 		}

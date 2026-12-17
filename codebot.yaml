@@ -28,8 +28,8 @@ defaults:
     mode: incremental                         # incremental | full
     blocking_severities: [blocking, important, nit]   # first-round findings: all block approval
     later_round_blocking_severities: [blocking]       # rounds 2+: others are advisory only
-    # Each review after the first also judges whether the review process is converging toward
-    # production-ready code with a reasonable number of added lines; if not, the review is stuck.
+    # Each review after the first also judges whether the review process has improved the PR
+    # overall; if not, the review is stuck.
     post_event_with_findings: REQUEST_CHANGES  # or COMMENT
     max_inline_comments: 50
   ci:
