@@ -54,8 +54,8 @@ time. If an open PR already tackles one of the costs, leave that cost to it and 
    - A slow test: keep what it checks, but make it cheaper (smaller problem sizes, fewer time steps
      or iterations, fewer parameter combinations, a coarser tolerance only where precision isn't
      what is being tested). The simplified test must still fail if the behaviour it guards breaks.
-   - A low-information test (duplicates another test, checks something the type system or another
-     test already guarantees, or is an expensive smoke test with no assertion that would plausibly
+   - A low-information test (duplicates another test, checks something that is already guaranteed elsewhere, 
+     or is an expensive smoke test with no assertion that would plausibly
      fail): delete it, and say in the PR body why it adds little.
    - General cost (slow code paths, repeated precompilation, missing or ineffective caches, needless
      reinstalls): fix the cause.

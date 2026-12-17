@@ -38,12 +38,9 @@ For each thread:
    style of the surrounding code. Prefer narrowing, simplifying or correcting existing code over adding
    new code paths, special cases, guards, caches or fallbacks, and don't generalize for hypothetical
    inputs. Add one focused test that would have caught the problem.
-4. If the smallest correct fix needs substantial new code (roughly more than 50 changed lines outside
-   tests, or a new mechanism or abstraction), don't implement it: mark the thread `needs_human` and
-   outline the fix in the reply.
-5. If the comment is wrong or already fixed, change nothing for it and explain why in the reply.
-6. If it needs a decision only a maintainer can make (API design, scope, trade-offs), say so.
-7. If a maintainer in the thread has explicitly asked to defer the problem to a follow-up issue (or to
+4. If the comment is wrong or already fixed, change nothing for it and explain why in the reply.
+5. If it needs a decision only a maintainer can make (API design, scope, trade-offs), say so.
+6. If a maintainer in the thread has explicitly asked to defer the problem to a follow-up issue (or to
    track it separately), don't change code for it: mark it `deferred` and write the issue in
    `follow_up_issue`. Codebot opens the issue, links it in the thread and resolves the thread. If a
    maintainer asked for something else codebot can't do (for example opening a new PR), mark it
