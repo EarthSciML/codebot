@@ -308,7 +308,7 @@ func BuiltinPolicy() Policy {
 			Binary:          "codex",
 			Approval:        "auto",
 			Model:           "gpt-6.2-sol",
-			ReasoningEffort: "xhigh",
+			ReasoningEffort: "medium",
 			ExtraArgs:       []string{},
 			Tasks: map[string]CodexSettings{
 				TaskReview:           {Sandbox: "read-only"},

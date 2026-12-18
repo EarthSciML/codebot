@@ -67,7 +67,7 @@ defaults:
     binary: codex
     approval: auto                            # auto: escalations go to codex's auto-reviewer; never: no escalations
     model: gpt-6.2-sol                        # latest sol model
-    reasoning_effort: xhigh                   # codex's "very high"
+    reasoning_effort: medium
     extra_args: []
     tasks:
       review:            {sandbox: read-only}

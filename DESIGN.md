@@ -16,7 +16,7 @@ this table is hardcoded; the table lists the *default* values.
 | Repos | EarthSciML/{EarthSciAST, EarthSciIntegrator, EarthSciASTDiff, EarthSciIO} |
 | Fork allowlist | Forks owned by `ctessum-claude` |
 | Drafts | Processed like any other PR |
-| Model | codex `gpt-6.2-sol` (latest sol), reasoning effort `xhigh`, for all tasks |
+| Model | codex `gpt-6.2-sol` (latest sol), reasoning effort `medium`, for all tasks |
 | Thread resolution | Bot resolves every thread it fixed, human-authored included |
 | Trigger | Polling daemon (no public endpoint needed) |
 | Host | This cluster: a Slurm job inside tmux; any node. Manual restart after walltime |
@@ -298,7 +298,7 @@ defaults:
   codex:
     binary: codex
     model: gpt-6.2-sol                        # or "latest:sol" → newest *-sol in codex's model list
-    reasoning_effort: xhigh
+    reasoning_effort: medium
     extra_args: []
     tasks:                                    # per-task overrides of the codex block
       review:            {sandbox: read-only}
