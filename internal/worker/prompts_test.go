@@ -53,7 +53,7 @@ func TestPromptVariants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, w := range []string{"git diff old new", "Calibrate to realistic use"} {
+	for _, w := range []string{"git diff old new", "assume that inputs have already been validated"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("review prompt missing %q", w)
 		}
