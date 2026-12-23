@@ -124,11 +124,11 @@ type CI struct {
 	FixFailures bool `yaml:"fix_failures"`
 	// SkipDuringReview marks codebot's commits on PRs [skip ci], so CI
 	// doesn't start and get cancelled on every review round, and pushes one
-	// empty commit to run CI once the reviews are done.
+	// empty commit to run CI once the reviews are done or stuck.
 	SkipDuringReview bool `yaml:"skip_during_review"`
 	// ApprovalEnvironment is the GitHub environment whose approval the repo's
 	// pull request workflows wait for (codebot must be a required reviewer).
-	// Codebot approves once its reviews are done, which holds CI for everyone's
+	// Codebot approves once its reviews are done or stuck, which holds CI for everyone's
 	// pushes. SkipDuringReview is then unnecessary, but works together with it.
 	// It has no effect in a repo whose workflows have no gate.
 	ApprovalEnvironment string   `yaml:"approval_environment"`

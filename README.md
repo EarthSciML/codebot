@@ -66,9 +66,8 @@ also triggers an update.
 
 The commits codebot pushes to a PR (review fixes, CI fixes, merges of the base branch) are marked
 `[skip ci]`, so CI doesn't start and get cancelled on every review round. Other people's pushes still
-start CI right away. When the reviews are done, codebot pushes an empty commit,
-"Run CI after codebot's review", and then fixes CI failures as usual. While the
-review is stuck, CI stays held; unstick the review or push a commit to get a CI run. Turn this off with
+start CI right away. When the reviews are done or stuck, codebot pushes an empty commit,
+"Run CI after codebot's review", and then fixes CI failures as usual. Turn this off with
 `ci.skip_during_review: false`. Merge such PRs with a merge commit or rebase: a squash merge's
 default message lists every commit message, so it would skip CI on the base branch too.
 

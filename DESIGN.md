@@ -94,7 +94,7 @@ already has a task running.
    (label `bot reviewing` while it runs).
 5. **Unresolved actionable threads** (bot's own, or human with write access) → `fix-review` task.
 5b. **CI held back during review** (`ci.skip_during_review`: the head is a codebot commit marked
-   `[skip ci]`, and the review is done, not stuck) → `run-ci`: push an empty commit via the API
+   `[skip ci]`, and the review is done or stuck) → `run-ci`: push an empty commit via the API
    (fast-forward only), recorded as reviewed.
 6. **Failed checks on head** (completed with failure/timed_out/cancelled) → `fix-ci` task.
 7. **Checks pending** → wait.
@@ -220,7 +220,7 @@ stuck label to stop that kind of work.
 **CI during review.** With `ci.skip_during_review`, all codebot commits on PRs carry `[skip ci]`, so
 Actions doesn't start a run that the next review round would cancel. GitHub then reports no
 Actions checks for that head, so required checks show as expected, never as passed. Once the
-review track has no work left and isn't stuck, step 5b starts CI with one empty commit, and CI
+review track has no work left or is stuck, step 5b starts CI with one empty commit, and CI
 fixing proceeds as usual. Pushes by others still start CI. Caveat: a squash
 merge with the default commit-list message would carry `[skip ci]` onto the base branch; a merge
 commit (titled with the PR) or rebase merge doesn't.

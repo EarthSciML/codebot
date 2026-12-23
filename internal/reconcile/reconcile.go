@@ -270,17 +270,16 @@ func decide(in Input) Decision {
 		}
 	}
 
-	// 3b. CI was held back ([skip ci]) while codebot reviewed; if the reviews
-	// are done, start it on the final code. A stuck review keeps it held.
+	// 3b. CI was held back ([skip ci]) while codebot reviewed; the reviews are
+	// done or stuck, so start it.
 	if ciHeld(in) {
-		if stuckOn(store.TrackReview) {
-			d.Action, d.Reason = ActStuck, "stuck on "+strings.Join(stuckWork, ", ")+"; CI held until the review is done"
-			return d
-		}
 		if !canPush && !CIWaiting(pr, pol.CI) {
 			return wait("CI held back by codebot's [skip ci] commit; bot cannot push to this PR")
 		}
 		d.Action, d.Reason = ActRunCI, "reviews finished; run the CI that was held back during review"
+		if stuckOn(store.TrackReview) {
+			d.Reason = "review stuck; run the CI that was held back during review"
+		}
 		return d
 	}
 
@@ -409,7 +408,7 @@ func CIWaiting(pr model.PR, ci config.CI) bool {
 }
 
 // ciHeld reports whether CI on the PR head is held back until the reviews are
-// done: it waits for approval, or the head is a codebot commit that skipped
+// done or stuck: it waits for approval, or the head is a codebot commit that skipped
 // CI. A human's [skip ci] is left alone. With an approval gate, skipped heads
 // count even if skip_during_review is off, since they may predate the gate.
 func ciHeld(in Input) bool {

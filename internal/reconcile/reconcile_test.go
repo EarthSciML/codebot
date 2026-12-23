@@ -592,10 +592,10 @@ func TestRunHeldCI(t *testing.T) {
 		{"review findings left to fix", input(held, func(in *Input) {
 			in.PR.Threads = []model.Thread{botFinding("T1", "blocking")}
 		}), ActFixReview},
-		{"review stuck: CI stays held", input(held, func(in *Input) {
+		{"review stuck: run the held CI", input(held, func(in *Input) {
 			in.State.StuckReason = "not improving"
 			in.PR.Labels = []string{"bot review stuck"}
-		}), ActStuck},
+		}), ActRunCI},
 		{"a human's [skip ci] is respected", input(held, func(in *Input) {
 			in.PR.Head.Message = "docs " + SkipCIMarker
 		}), ActApprove}, // as for any PR without checks; codebot doesn't start CI
@@ -703,7 +703,7 @@ func TestApprovalGate(t *testing.T) {
 		{"human push not reviewed", func(in *Input) { in.PR.Head = model.Commit{OID: "new", Message: "x"} }, ActReview},
 		{"review stuck", func(in *Input) {
 			in.State.StuckReason, in.PR.Labels = "not improving", []string{"bot review stuck"}
-		}, ActStuck},
+		}, ActRunCI},
 		{"waiting for another PR", func(in *Input) { in.Held = "depends on o/r#1" }, ActWait},
 		{"already approved: ordinary pending checks", func(in *Input) { in.PR.Checks[0].Conclusion = "IN_PROGRESS" }, ActWait},
 	} {
