@@ -63,6 +63,12 @@ func (r Run) Args(schemaPath, outPath string) []string {
 	if s.ReasoningEffort != "" {
 		args = append(args, "-c", "model_reasoning_effort="+s.ReasoningEffort)
 	}
+	if strings.TrimSpace(s.Instructions) != "" {
+		// Sent as a developer message, next to any AGENTS.md codex finds itself.
+		// The value is parsed as TOML, and a JSON string is a valid TOML string.
+		q, _ := json.Marshal(s.Instructions) // a string always marshals
+		args = append(args, "-c", "developer_instructions="+string(q))
+	}
 	if s.Sandbox == "workspace-write" && s.Network != nil {
 		args = append(args, "-c", "sandbox_workspace_write.network_access="+strconv.FormatBool(*s.Network))
 	}

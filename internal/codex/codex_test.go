@@ -34,6 +34,17 @@ func TestArgs(t *testing.T) {
 	}
 }
 
+func TestArgsInstructions(t *testing.T) {
+	r := Run{Settings: config.CodexSettings{Instructions: "say \"hi\"\nthen stop"}}
+	if got, want := r.Args("a", "b"), `developer_instructions="say \"hi\"\nthen stop"`; !slices.Contains(got, want) {
+		t.Errorf("args %q missing %q", got, want)
+	}
+	r.Settings.Instructions = ""
+	if got := strings.Join(r.Args("a", "b"), " "); strings.Contains(got, "developer_instructions") {
+		t.Errorf("empty instructions should not be passed: %q", got)
+	}
+}
+
 func TestEnvScrubsCredentials(t *testing.T) {
 	t.Setenv("GH_TOKEN", "secret")
 	t.Setenv("GITHUB_TOKEN", "secret")

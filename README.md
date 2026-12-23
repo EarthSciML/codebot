@@ -28,6 +28,10 @@ bin/codebot config check
 bin/codebot config show owner/repo     # effective settings for one repo
 ```
 
+To give every agent session standing instructions, like an `AGENTS.md`, set `codex.instructions` under
+`defaults:`, a repo's `overrides:`, or a single task (`codex.tasks.<kind>.instructions`). The most specific
+one is used, along with the repo's own `AGENTS.md` if it has one.
+
 ## Run
 
 ```sh

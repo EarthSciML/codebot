@@ -192,6 +192,9 @@ type CodexSettings struct {
 	// WritableDirs are extra directories codex may write in workspace-write
 	// mode (e.g. ~/.julia, ~/.cargo for package caches). ~ is expanded.
 	WritableDirs []string `yaml:"writable_dirs,omitempty"`
+	// Instructions are standing instructions for the agent, like an AGENTS.md.
+	// They are given in addition to the repo's own AGENTS.md.
+	Instructions string `yaml:"instructions,omitempty"`
 }
 
 type Codex struct {
@@ -200,6 +203,7 @@ type Codex struct {
 	Model           string                   `yaml:"model"`
 	ReasoningEffort string                   `yaml:"reasoning_effort"`
 	ExtraArgs       []string                 `yaml:"extra_args"`
+	Instructions    string                   `yaml:"instructions"` // "" = none
 	Tasks           map[string]CodexSettings `yaml:"tasks"`
 }
 
@@ -217,7 +221,7 @@ var TaskKinds = []string{TaskReview, TaskFixReview, TaskFixCI, TaskResolveConfli
 
 // ForTask returns the effective codex settings for a task kind.
 func (c Codex) ForTask(kind string) CodexSettings {
-	out := CodexSettings{Approval: c.Approval, Model: c.Model, ReasoningEffort: c.ReasoningEffort, ExtraArgs: c.ExtraArgs}
+	out := CodexSettings{Approval: c.Approval, Model: c.Model, ReasoningEffort: c.ReasoningEffort, ExtraArgs: c.ExtraArgs, Instructions: c.Instructions}
 	t := c.Tasks[kind]
 	if t.Approval != "" {
 		out.Approval = t.Approval
@@ -234,6 +238,9 @@ func (c Codex) ForTask(kind string) CodexSettings {
 		out.ExtraArgs = t.ExtraArgs
 	}
 	out.WritableDirs = t.WritableDirs
+	if t.Instructions != "" {
+		out.Instructions = t.Instructions
+	}
 	return out
 }
 
@@ -264,6 +271,9 @@ type Commit struct {
 }
 
 func boolp(b bool) *bool { return &b }
+
+// DefaultInstructions is the built-in value of codex.instructions.
+const DefaultInstructions = "do not store large amounts of data in /tmp because it is backed by RAM. Use /scratch/ctessum/codebot instead."
 
 // BuiltinPolicy is the policy used for anything the file leaves out.
 func BuiltinPolicy() Policy {
@@ -320,6 +330,7 @@ func BuiltinPolicy() Policy {
 			Model:           "gpt-6.3-astra",
 			ReasoningEffort: "low",
 			ExtraArgs:       []string{},
+			Instructions:    DefaultInstructions,
 			Tasks: map[string]CodexSettings{
 				TaskReview:           {Sandbox: "read-only"},
 				TaskFixReview:        {Sandbox: "workspace-write", Network: boolp(true)},

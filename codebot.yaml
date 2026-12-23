@@ -71,14 +71,19 @@ defaults:
     model: gpt-6.3-astra                      # codex's default model and effort
     reasoning_effort: low
     extra_args: []
+    # Standing instructions for every agent session, like an AGENTS.md (a repo's own AGENTS.md
+    # is read too). "" = none; a task's own `instructions` replaces this. Use `|` for multiple lines.
+    instructions: >-
+      do not store large amounts of data in /tmp because it is backed by RAM.
+      Use /scratch/ctessum/codebot instead.
     tasks:
       review:            {sandbox: read-only}
       graph:             {sandbox: read-only}   # PR dependency graph (not overridable per repo)
-      # writable_dirs: extra dirs codex may write (package caches), e.g. [~/.julia, ~/.cargo]
-      fix-review:        {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup]}
-      fix-ci:            {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup]}
-      resolve-conflicts: {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup]}
-      ci-speed:          {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup]}
+      # writable_dirs: extra dirs codex may write (package caches, and the scratch dir named in instructions)
+      fix-review:        {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup, /scratch/ctessum/codebot]}
+      fix-ci:            {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup, /scratch/ctessum/codebot]}
+      resolve-conflicts: {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup, /scratch/ctessum/codebot]}
+      ci-speed:          {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup, /scratch/ctessum/codebot]}
   prompts_dir: ""                             # empty = built-in prompts
   labels:
     # Optional status labels; set to "" to disable.

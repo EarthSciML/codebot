@@ -130,7 +130,9 @@ only chased once review is settled (avoids fixing CI on code that's about to cha
 
 All tasks run `codex exec` non-interactively in a worktree checked out at the PR head, with
 `--output-schema` so results come back as validated JSON. Prompts live in `prompts/*.md`
-(embedded in the binary, overridable per repo; a repo's own `AGENTS.md` is picked up by codex).
+(embedded in the binary, overridable per repo; a repo's own `AGENTS.md` is picked up by codex). `codex.instructions`
+(per repo or per task) adds standing instructions to every session, passed as codex's
+`developer_instructions`.
 
 | Task | Sandbox | Codex output | Daemon then… |
 |---|---|---|---|
@@ -325,6 +327,7 @@ defaults:
     model: gpt-6.3-astra                      # or "latest:sol" → newest *-sol in codex's model list
     reasoning_effort: low
     extra_args: []
+    instructions: "do not store …"            # standing instructions, like an AGENTS.md; "" = none
     tasks:                                    # per-task overrides of the codex block
       review:            {sandbox: read-only}
       graph:             {sandbox: read-only}   # from defaults only

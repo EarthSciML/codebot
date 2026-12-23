@@ -78,6 +78,30 @@ repos:
 	}
 }
 
+func TestInstructions(t *testing.T) {
+	cfg, err := Parse([]byte(minimal + `
+  - name: o/b
+    overrides: {codex: {instructions: "repo", tasks: {review: {instructions: "review only"}}}}
+  - name: o/c
+    overrides: {codex: {instructions: ""}}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ repo, task, want string }{
+		{"o/a", TaskReview, DefaultInstructions},
+		{"o/a", TaskGraph, DefaultInstructions},
+		{"o/b", TaskFixCI, "repo"},
+		{"o/b", TaskReview, "review only"},
+		{"o/c", TaskFixCI, ""},
+	} {
+		r, _ := cfg.Repo(c.repo)
+		if got := r.Policy.Codex.ForTask(c.task).Instructions; got != c.want {
+			t.Errorf("%s %s instructions = %q, want %q", c.repo, c.task, got, c.want)
+		}
+	}
+}
+
 func TestErrors(t *testing.T) {
 	cases := map[string]string{
 		"unknown top key":    minimal + "bogus: 1\n",
