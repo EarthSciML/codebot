@@ -11,6 +11,7 @@ import (
 	"github.com/ctessum/codebot/internal/config"
 	"github.com/ctessum/codebot/internal/gitws"
 	"github.com/ctessum/codebot/internal/model"
+	"github.com/ctessum/codebot/internal/reconcile"
 )
 
 // NeedsHumanError means the task finished but concluded a human must act;
@@ -122,4 +123,14 @@ func saveShow(ctx context.Context, co *checkout, sha string) {
 
 func trailer(pol config.Policy, taskID int64) string {
 	return fmt.Sprintf("\n\n%s: %d", pol.Commit.Trailer, taskID)
+}
+
+// holdCI is added to the message of every commit codebot makes on a PR (before
+// the trailer): the commit gets reviewed first, and CI runs once that's done
+// (reconcile.ActRunCI).
+func holdCI(pol config.Policy) string {
+	if !pol.CI.SkipDuringReview {
+		return ""
+	}
+	return "\n\n" + reconcile.SkipCIMarker + " (codebot runs CI once its reviews are done)"
 }

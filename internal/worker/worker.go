@@ -290,14 +290,15 @@ func (w *Worker) markStuck(ctx context.Context, repo config.Repo, perm model.Per
 }
 
 var labelColors = map[string][2]string{
-	"changes_requested": {"e99695", "Codebot: findings, failing CI or conflicts outstanding"},
-	"waiting_for_ci":    {"bfd4f2", "Codebot: everything else done; waiting for checks"},
-	"reviewing":         {"fbca04", "Codebot is reviewing this PR"},
-	"fixing":            {"1d76db", "Codebot is pushing fixes to this PR"},
-	"approved":          {"0e8a16", "Codebot: reviewed, findings fixed, CI green"},
-	"stuck_review":      {"d93f0b", "Codebot stopped reviewing/fixing review threads; needs a human"},
-	"stuck_ci":          {"d93f0b", "Codebot stopped fixing CI; needs a human"},
-	"stuck_conflicts":   {"d93f0b", "Codebot stopped resolving merge conflicts; needs a human"},
+	"changes_requested":      {"e99695", "Codebot: findings, failing CI or conflicts outstanding"},
+	"waiting_for_ci":         {"bfd4f2", "Codebot: everything else done; waiting for checks"},
+	"waiting_for_dependency": {"c5def5", "Codebot: waiting for another open PR to be merged or closed first"},
+	"reviewing":              {"fbca04", "Codebot is reviewing this PR"},
+	"fixing":                 {"1d76db", "Codebot is pushing fixes to this PR"},
+	"approved":               {"0e8a16", "Codebot: reviewed, findings fixed, CI green"},
+	"stuck_review":           {"d93f0b", "Codebot stopped reviewing/fixing review threads; needs a human"},
+	"stuck_ci":               {"d93f0b", "Codebot stopped fixing CI; needs a human"},
+	"stuck_conflicts":        {"d93f0b", "Codebot stopped resolving merge conflicts; needs a human"},
 }
 
 func (w *Worker) applyLabels(ctx context.Context, repo config.Repo, pr model.PR, plan reconcile.LabelPlan, log *slog.Logger) error {
@@ -331,7 +332,7 @@ func (w *Worker) ensureLabels(ctx context.Context, repo config.Repo, log *slog.L
 	}
 	l := repo.Policy.Labels
 	ok := true
-	for role, name := range map[string]string{"changes_requested": l.ChangesRequested, "waiting_for_ci": l.WaitingForCI, "reviewing": l.Reviewing, "fixing": l.Fixing, "approved": l.Approved,
+	for role, name := range map[string]string{"changes_requested": l.ChangesRequested, "waiting_for_ci": l.WaitingForCI, "waiting_for_dependency": l.WaitingForDependency, "reviewing": l.Reviewing, "fixing": l.Fixing, "approved": l.Approved,
 		"stuck_review": l.StuckReview, "stuck_ci": l.StuckCI, "stuck_conflicts": l.StuckConflicts} {
 		if name == "" {
 			continue // disabled optional label
@@ -354,11 +355,20 @@ func (w *Worker) forget(repo config.Repo, number int) error {
 	return w.Store.ResetFailures(repo.FullName(), number)
 }
 
-// runHeldCI pushes an empty commit on top of a codebot [skip ci] head, so CI
+// runHeldCI starts CI on a reviewed PR. If workflow runs wait for
+// approval, it approves them. Otherwise it pushes an empty commit on top of a codebot [skip ci] head, so CI
 // runs once on the reviewed code. The commit counts as reviewed: it changes
 // nothing.
 func (w *Worker) runHeldCI(ctx context.Context, repo config.Repo, pr model.PR, st store.PRState, log *slog.Logger) error {
 	owner, name := repo.Owner, repo.Name
+	if reconcile.CIWaiting(pr, repo.Policy.CI) {
+		n, err := w.GH.ApproveRuns(ctx, owner, name, pr.Head.OID, repo.Policy.CI.ApprovalEnvironment, "Codebot has reviewed this commit.")
+		if err != nil {
+			return fmt.Errorf("approving CI: %w", err)
+		}
+		log.Info("approved CI held back during review", "runs", n, "head", pr.Head.OID)
+		return nil
+	}
 	if pr.HeadRepo != "" {
 		owner, name, _ = strings.Cut(pr.HeadRepo, "/")
 	}

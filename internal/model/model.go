@@ -127,6 +127,7 @@ type PR struct {
 	Repo                string // owner/name
 	Number              int
 	Title               string
+	Body                string // description
 	URL                 string
 	Author              string
 	IsDraft             bool

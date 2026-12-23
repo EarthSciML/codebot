@@ -11,7 +11,6 @@ import (
 	"github.com/ctessum/codebot/internal/gitws"
 	"github.com/ctessum/codebot/internal/model"
 	"github.com/ctessum/codebot/internal/prompts"
-	"github.com/ctessum/codebot/internal/reconcile"
 	"github.com/ctessum/codebot/internal/store"
 )
 
@@ -133,9 +132,7 @@ func (w *Worker) FixReview(ctx context.Context, repo config.Repo, pr model.PR, t
 	if msg == "" {
 		msg = "fix: address review feedback"
 	}
-	if pol.CI.SkipDuringReview {
-		msg += "\n\n" + reconcile.SkipCIMarker + " (codebot runs CI once its reviews are done)"
-	}
+	msg += holdCI(pol)
 	sha, files, err := wt.CommitAll(ctx, who, msg+trailer(pol, taskID))
 	if err != nil {
 		return nil, err

@@ -10,6 +10,7 @@ poll_interval: 90s                   # stretched automatically to fit the GraphQ
 thread_refresh: 10m                  # refetch an unchanged PR's review threads this often
 graphql_reserve: 500                 # GraphQL points/hour left for other users of github_user
 max_concurrent_tasks: 4
+graph_refresh: 6h                    # redo the PR dependency graph at least this often (also on PR changes)
 shutdown_grace: 60s
 log_level: info
 
@@ -36,7 +37,8 @@ defaults:
     max_inline_comments: 50
   ci:
     fix_failures: true
-    skip_during_review: true                  # [skip ci] on review-fix commits; one CI run when reviews finish
+    skip_during_review: false                 # [skip ci] on codebot's commits; not needed with approval_environment
+    approval_environment: pr-ci               # approve PR workflows waiting for this GitHub environment once reviewed
     ignore_checks: []                         # regexes of check names never chased
     required_checks: []                       # regexes; empty = all reported checks
     log_tail_lines: 400
@@ -66,11 +68,12 @@ defaults:
   codex:
     binary: codex
     approval: auto                            # auto: escalations go to codex's auto-reviewer; never: no escalations
-    model: gpt-6.2-sol                        # latest sol model
-    reasoning_effort: medium
+    model: gpt-6.3-astra                      # codex's default model and effort
+    reasoning_effort: low
     extra_args: []
     tasks:
       review:            {sandbox: read-only}
+      graph:             {sandbox: read-only}   # PR dependency graph (not overridable per repo)
       # writable_dirs: extra dirs codex may write (package caches), e.g. [~/.julia, ~/.cargo]
       fix-review:        {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup]}
       fix-ci:            {sandbox: workspace-write, network: true, writable_dirs: [~/.cargo, ~/.rustup, ~/.julia, ~/.juliaup]}
@@ -81,6 +84,7 @@ defaults:
     # Optional status labels; set to "" to disable.
     changes_requested: "bot changes requested"   # on while findings/CI/conflicts are outstanding
     waiting_for_ci: "bot waiting for CI"         # on while pending checks are all that's left
+    waiting_for_dependency: "codebot waiting for dependency"   # on while the PR depends on another open PR
     # Required. reviewing/fixing are on while that task runs or is the PR's next step.
     reviewing: "bot reviewing"
     fixing:    "bot fixing"

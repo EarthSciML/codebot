@@ -23,7 +23,7 @@ query($owner: String!, $name: String!, $cursor: String) {
     pullRequests(states: OPEN, first: 20, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number title url isDraft isCrossRepository maintainerCanModify mergeable updatedAt
+        number title body url isDraft isCrossRepository maintainerCanModify mergeable updatedAt
         author { login }
         headRefName baseRefName
         headRepositoryOwner { login }
@@ -114,6 +114,7 @@ type rawLogin struct {
 type rawPR struct {
 	Number              int       `json:"number"`
 	Title               string    `json:"title"`
+	Body                string    `json:"body"`
 	URL                 string    `json:"url"`
 	IsDraft             bool      `json:"isDraft"`
 	IsCrossRepository   bool      `json:"isCrossRepository"`
@@ -358,6 +359,7 @@ func normalizePR(fullName string, rp rawPR) model.PR {
 		Repo:                fullName,
 		Number:              rp.Number,
 		Title:               rp.Title,
+		Body:                rp.Body,
 		URL:                 rp.URL,
 		Author:              login(rp.Author),
 		IsDraft:             rp.IsDraft,

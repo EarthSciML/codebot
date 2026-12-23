@@ -54,6 +54,7 @@ type Config struct {
 	ThreadRefresh      Duration // reuse an unchanged PR's review threads this long
 	GraphQLReserve     int      // GraphQL points per hour to leave for other users of the account
 	MaxConcurrentTasks int
+	GraphRefresh       Duration // redo the PR dependency graph at least this often
 	ShutdownGrace      Duration
 	LogLevel           string
 	Defaults           Policy // file defaults merged over built-ins
@@ -121,13 +122,19 @@ type Review struct {
 
 type CI struct {
 	FixFailures bool `yaml:"fix_failures"`
-	// SkipDuringReview marks codebot's review-fix commits [skip ci], so CI
+	// SkipDuringReview marks codebot's commits on PRs [skip ci], so CI
 	// doesn't start and get cancelled on every review round, and pushes one
-	// empty commit to run CI once the reviews are done.
-	SkipDuringReview bool     `yaml:"skip_during_review"`
-	IgnoreChecks     []string `yaml:"ignore_checks"`   // regexes
-	RequiredChecks   []string `yaml:"required_checks"` // regexes; empty = all reported
-	LogTailLines     int      `yaml:"log_tail_lines"`
+	// empty commit to run CI once the reviews are done or stuck.
+	SkipDuringReview bool `yaml:"skip_during_review"`
+	// ApprovalEnvironment is the GitHub environment whose approval the repo's
+	// pull request workflows wait for (codebot must be a required reviewer).
+	// Codebot approves once its reviews are done or stuck, which holds CI for everyone's
+	// pushes. SkipDuringReview is then unnecessary, but works together with it.
+	// It has no effect in a repo whose workflows have no gate.
+	ApprovalEnvironment string   `yaml:"approval_environment"`
+	IgnoreChecks        []string `yaml:"ignore_checks"`   // regexes
+	RequiredChecks      []string `yaml:"required_checks"` // regexes; empty = all reported
+	LogTailLines        int      `yaml:"log_tail_lines"`
 }
 
 type Conflicts struct {
@@ -203,9 +210,10 @@ const (
 	TaskFixCI            = "fix-ci"
 	TaskResolveConflicts = "resolve-conflicts"
 	TaskCISpeed          = "ci-speed"
+	TaskGraph            = "graph" // PR dependency graph; spans repos, so uses `defaults:` only
 )
 
-var TaskKinds = []string{TaskReview, TaskFixReview, TaskFixCI, TaskResolveConflicts, TaskCISpeed}
+var TaskKinds = []string{TaskReview, TaskFixReview, TaskFixCI, TaskResolveConflicts, TaskCISpeed, TaskGraph}
 
 // ForTask returns the effective codex settings for a task kind.
 func (c Codex) ForTask(kind string) CodexSettings {
@@ -233,12 +241,14 @@ type Labels struct {
 	// ChangesRequested stays on while the PR has outstanding work (unresolved
 	// findings, failing CI, conflicts) and is neither approved nor stuck.
 	ChangesRequested string `yaml:"changes_requested"`
-	// WaitingForCI is on while pending checks are all that is left. Both
-	// optional labels are disabled by an empty name.
+	// WaitingForCI is on while pending checks are all that is left. This,
+	// ChangesRequested and WaitingForDependency are disabled by an empty name.
 	WaitingForCI string `yaml:"waiting_for_ci"`
-	Reviewing    string `yaml:"reviewing"`
-	Fixing       string `yaml:"fixing"`
-	Approved     string `yaml:"approved"`
+	// WaitingForDependency is on while the PR depends on another open PR.
+	WaitingForDependency string `yaml:"waiting_for_dependency"`
+	Reviewing            string `yaml:"reviewing"`
+	Fixing               string `yaml:"fixing"`
+	Approved             string `yaml:"approved"`
 	// Stuck labels, one per kind of work. Each stops only its own kind:
 	// review (reviews and review-thread fixes), CI fixes, or conflict merges.
 	StuckReview    string `yaml:"stuck_review"`
@@ -307,8 +317,8 @@ func BuiltinPolicy() Policy {
 		Codex: Codex{
 			Binary:          "codex",
 			Approval:        "auto",
-			Model:           "gpt-6.2-sol",
-			ReasoningEffort: "medium",
+			Model:           "gpt-6.3-astra",
+			ReasoningEffort: "low",
 			ExtraArgs:       []string{},
 			Tasks: map[string]CodexSettings{
 				TaskReview:           {Sandbox: "read-only"},
@@ -316,18 +326,20 @@ func BuiltinPolicy() Policy {
 				TaskFixCI:            {Sandbox: "workspace-write", Network: boolp(true)},
 				TaskResolveConflicts: {Sandbox: "workspace-write", Network: boolp(true)},
 				TaskCISpeed:          {Sandbox: "workspace-write", Network: boolp(true)},
+				TaskGraph:            {Sandbox: "read-only"},
 			},
 		},
 		Labels: Labels{
-			ChangesRequested: "bot changes requested",
-			WaitingForCI:     "bot waiting for CI",
-			Reviewing:        "bot reviewing",
-			Fixing:           "bot fixing",
-			Approved:         "bot approved",
-			StuckReview:      "bot review stuck",
-			StuckCI:          "bot CI stuck",
-			StuckConflicts:   "bot conflicts stuck",
-			CreateMissing:    true,
+			ChangesRequested:     "bot changes requested",
+			WaitingForCI:         "bot waiting for CI",
+			WaitingForDependency: "codebot waiting for dependency",
+			Reviewing:            "bot reviewing",
+			Fixing:               "bot fixing",
+			Approved:             "bot approved",
+			StuckReview:          "bot review stuck",
+			StuckCI:              "bot CI stuck",
+			StuckConflicts:       "bot conflicts stuck",
+			CreateMissing:        true,
 		},
 		Commit: Commit{AuthorName: "", AuthorEmail: "", Trailer: "Codebot-Task"},
 	}
@@ -341,6 +353,7 @@ type fileConfig struct {
 	ThreadRefresh      *Duration `yaml:"thread_refresh"`
 	GraphQLReserve     *int      `yaml:"graphql_reserve"`
 	MaxConcurrentTasks *int      `yaml:"max_concurrent_tasks"`
+	GraphRefresh       *Duration `yaml:"graph_refresh"`
 	ShutdownGrace      *Duration `yaml:"shutdown_grace"`
 	LogLevel           string    `yaml:"log_level"`
 	Defaults           yaml.Node `yaml:"defaults"`
@@ -380,6 +393,7 @@ func Parse(b []byte) (*Config, error) {
 		ThreadRefresh:      Duration(10 * time.Minute),
 		GraphQLReserve:     500,
 		MaxConcurrentTasks: 4,
+		GraphRefresh:       Duration(6 * time.Hour),
 		ShutdownGrace:      Duration(60 * time.Second),
 		LogLevel:           fc.LogLevel,
 	}
@@ -394,6 +408,9 @@ func Parse(b []byte) (*Config, error) {
 	}
 	if fc.MaxConcurrentTasks != nil {
 		cfg.MaxConcurrentTasks = *fc.MaxConcurrentTasks
+	}
+	if fc.GraphRefresh != nil {
+		cfg.GraphRefresh = *fc.GraphRefresh
 	}
 	if fc.ShutdownGrace != nil {
 		cfg.ShutdownGrace = *fc.ShutdownGrace
@@ -527,6 +544,9 @@ func (c *Config) validate() error {
 	if c.GraphQLReserve < 0 || c.GraphQLReserve >= 5000 {
 		add("graphql_reserve must be between 0 and 4999")
 	}
+	if c.GraphRefresh.D() < 10*time.Minute {
+		add("graph_refresh must be at least 10m")
+	}
 	if c.MaxConcurrentTasks < 1 {
 		add("max_concurrent_tasks must be >= 1")
 	}
@@ -635,7 +655,7 @@ func validatePolicy(where string, p Policy) []string {
 		}
 	}
 	names := required
-	for _, n := range []string{l.ChangesRequested, l.WaitingForCI} {
+	for _, n := range []string{l.ChangesRequested, l.WaitingForCI, l.WaitingForDependency} {
 		if n != "" {
 			names = append(names, n)
 		}

@@ -233,3 +233,44 @@ func (c *Client) PRComments(ctx context.Context, owner, name string, number int)
 	}
 	return out, nil
 }
+
+// ApproveRuns approves every workflow run of commit sha that is waiting for
+// the given environment's required reviewers, and returns how many it approved.
+func (c *Client) ApproveRuns(ctx context.Context, owner, name, sha, environment, comment string) (int, error) {
+	var out struct {
+		Runs []WorkflowRun `json:"workflow_runs"`
+	}
+	if err := c.REST(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/actions/runs?head_sha=%s&status=waiting&per_page=100",
+		owner, name, sha), nil, &out); err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, r := range out.Runs {
+		path := fmt.Sprintf("/repos/%s/%s/actions/runs/%d/pending_deployments", owner, name, r.ID)
+		var pending []struct {
+			Environment struct {
+				ID   int64  `json:"id"`
+				Name string `json:"name"`
+			} `json:"environment"`
+			CanApprove bool `json:"current_user_can_approve"`
+		}
+		if err := c.REST(ctx, http.MethodGet, path, nil, &pending); err != nil {
+			return n, err
+		}
+		for _, p := range pending {
+			if p.Environment.Name != environment {
+				continue
+			}
+			if !p.CanApprove {
+				return n, fmt.Errorf("not a required reviewer of environment %s in %s/%s", environment, owner, name)
+			}
+			if err := c.REST(ctx, http.MethodPost, path, map[string]any{
+				"environment_ids": []int64{p.Environment.ID}, "state": "approved", "comment": comment,
+			}, nil); err != nil {
+				return n, err
+			}
+			n++
+		}
+	}
+	return n, nil
+}

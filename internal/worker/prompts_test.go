@@ -25,6 +25,7 @@ func TestBuiltinPromptsRender(t *testing.T) {
 		config.TaskCISpeed: ciSpeedPromptData{Repo: "o/r", Workflow: "CI", WorkflowPath: ".github/workflows/ci.yml",
 			Branch: "main", BaseSHA: "b", Threshold: "30 min", DataPath: "/jobs.md", HistoryPath: "/hist.md",
 			Logs: []ciLog{{Job: "test (1.11)", Duration: "47 min", Path: "/logs/1.log"}}},
+		config.TaskGraph: graphPromptData{Count: 3, IndexPath: "/index.md", PrevPath: "/prev.json", Mirrors: []string{"o/r: `/m/o/r.git`"}},
 	}
 	want := map[string][]string{
 		config.TaskReview:           {"changes made since then", "merge of the base branch", "/inc"},
@@ -32,6 +33,7 @@ func TestBuiltinPromptsRender(t *testing.T) {
 		config.TaskResolveConflicts: {"- `a.go`", "git log --oneline mb..h"},
 		config.TaskFixCI:            {"### test — FAILURE", "`/log`", "boom"},
 		config.TaskCISpeed:          {"workflow CI", "under 30 min", "splitting it into multiple CI jobs", "- test (1.11) (47 min): `/logs/1.log`", "previous attempts to speed up", "`/hist.md`"},
+		config.TaskGraph:            {"3 open PRs", "`/index.md`", "previous graph is in `/prev.json`", "- o/r: `/m/o/r.git`"},
 	}
 	for _, kind := range config.TaskKinds {
 		out, err := prompts.Render("", kind, cases[kind])

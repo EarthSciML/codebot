@@ -1,10 +1,12 @@
 // Package daemon is codebot's long-running poll loop.
 //
-// Each pass snapshots every repo, runs the reconciler on every open PR, and
-// acts: label/approve/stuck changes happen inline; tasks start in goroutines
-// up to max_concurrent_tasks. A PR whose task can't start for lack of a slot
-// still gets its labels updated (so it shows as queued). When a task finishes
-// the daemon runs another pass right away instead of waiting for the timer.
+// Each pass snapshots every repo, has an agent update the graph of dependencies
+// between the open PRs if they changed, runs the reconciler on every open PR
+// (PRs that depend on another open PR are held), and acts: label/approve/stuck
+// changes happen inline; tasks start in goroutines up to max_concurrent_tasks.
+// A PR whose task can't start for lack of a slot still gets its labels updated
+// (so it shows as queued). When a task finishes the daemon runs another pass
+// right away instead of waiting for the timer.
 package daemon
 
 import (
@@ -14,12 +16,14 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/ctessum/codebot/internal/config"
+	"github.com/ctessum/codebot/internal/depgraph"
 	"github.com/ctessum/codebot/internal/gh"
 	"github.com/ctessum/codebot/internal/model"
 	"github.com/ctessum/codebot/internal/reconcile"
@@ -45,6 +49,11 @@ type Daemon struct {
 	wg       sync.WaitGroup
 	kick     chan struct{}
 	ci       map[string]*ciScan // repo -> CI speed check state (guarded by mu)
+
+	// PR dependency graph (guarded by mu). graph is replaced, never modified.
+	graph         *depgraph.Graph
+	planning      bool
+	graphFailedAt time.Time
 
 	// pauseUntil holds off polling, even when kicked, while the GraphQL
 	// budget is used up. Only the Run goroutine touches it.
@@ -98,6 +107,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 	usr1 := make(chan os.Signal, 1)
 	signal.Notify(usr1, syscall.SIGUSR1)
 	defer signal.Stop(usr1)
+
+	b, err := d.Store.Graph()
+	if err != nil {
+		return err
+	}
+	if d.graph, err = depgraph.Decode(b); err != nil {
+		d.Log.Error("ignoring the saved dependency graph", "err", err)
+	}
 
 	cfg := d.config()
 	d.Log.Info("codebot started", "repos", len(cfg.Repos), "poll", cfg.PollInterval.D(),
@@ -198,6 +215,8 @@ func (d *Daemon) pass(ctx context.Context) time.Duration {
 	}
 	wait := cfg.PollInterval.D()
 	var cands []candidate
+	var snaps []repoSnap
+	asOf := time.Now()
 	cost, remaining, resetAt := 0, -1, ""
 	for _, repo := range cfg.Repos {
 		if ctx.Err() != nil {
@@ -223,10 +242,19 @@ func (d *Daemon) pass(ctx context.Context) time.Duration {
 			d.Log.Error("snapshot failed", "repo", repo.FullName(), "err", err)
 			continue
 		}
-		for _, pr := range snap.PRs {
-			c, err := d.evaluate(ctx, repo, snap.Permission, pr)
+		snaps = append(snaps, repoSnap{repo, snap})
+	}
+	graph := d.updateGraph(ctx, cfg, snaps, asOf)
+	open := openPRs(cfg, snaps)
+	for _, s := range snaps {
+		for _, pr := range s.snap.PRs {
+			if ctx.Err() != nil {
+				return wait
+			}
+			held, dep := graph.Hold(depgraph.Key(pr), open)
+			c, err := d.evaluate(ctx, s.repo, s.snap.Permission, pr, held, dep)
 			if err != nil {
-				d.Log.Error("acting on PR", "pr", key(repo, pr.Number), "err", err)
+				d.Log.Error("acting on PR", "pr", key(s.repo, pr.Number), "err", err)
 			} else if c != nil {
 				cands = append(cands, *c)
 			}
@@ -302,9 +330,94 @@ func sortCandidates(cs []candidate) {
 
 func key(repo config.Repo, n int) string { return fmt.Sprintf("%s#%d", repo.FullName(), n) }
 
+// repoSnap is one repo's state in a pass.
+type repoSnap struct {
+	repo config.Repo
+	snap model.Repo
+}
+
+// openPRs returns a function that reports whether a PR is open. PRs of a
+// monitored repo whose snapshot failed count as open.
+func openPRs(cfg *config.Config, snaps []repoSnap) func(string) bool {
+	open, unknown := map[string]bool{}, map[string]bool{}
+	for _, r := range cfg.Repos {
+		unknown[r.FullName()] = true
+	}
+	for _, s := range snaps {
+		delete(unknown, s.repo.FullName())
+		for _, pr := range s.snap.PRs {
+			open[depgraph.Key(pr)] = true
+		}
+	}
+	return func(k string) bool {
+		repo, _, _ := strings.Cut(k, "#")
+		return open[k] || unknown[repo]
+	}
+}
+
+// updateGraph starts redoing the dependency graph in the background if the
+// open PRs changed, and returns the current one (nil before the first). It
+// takes no task slot, since PR tasks may be waiting for it.
+func (d *Daemon) updateGraph(ctx context.Context, cfg *config.Config, snaps []repoSnap, asOf time.Time) *depgraph.Graph {
+	d.mu.Lock()
+	g, busy := d.graph, d.planning || time.Since(d.graphFailedAt) < cfg.Defaults.Limits.RetryBackoff.D()
+	d.mu.Unlock()
+	if busy || d.draining.Load() || len(snaps) < len(cfg.Repos) {
+		return g
+	}
+	var prs []model.PR
+	trailer := map[string]string{}
+	for _, s := range snaps {
+		trailer[s.repo.FullName()] = s.repo.Policy.Commit.Trailer
+		for _, pr := range s.snap.PRs {
+			if reconcile.Trusted(pr, s.repo.Policy.Scope) {
+				prs = append(prs, pr)
+			}
+		}
+	}
+	why := g.Stale(prs, func(pr model.PR) bool { return pr.Head.HasTrailer(trailer[pr.Repo]) }, asOf, cfg.GraphRefresh.D())
+	if why == "" {
+		return g
+	}
+	const busyKey = "dependency graph"
+	d.mu.Lock()
+	d.planning = true
+	d.busy[busyKey] = config.TaskGraph
+	d.mu.Unlock()
+	d.Log.Info("updating the PR dependency graph", "reason", why, "prs", len(prs))
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		next, err := d.W.PlanGraph(ctx, cfg, prs, g, asOf)
+		d.mu.Lock()
+		d.planning = false
+		delete(d.busy, busyKey)
+		if err != nil {
+			d.graphFailedAt = time.Now()
+		} else {
+			d.graph = next
+		}
+		d.mu.Unlock()
+		if err != nil {
+			d.Log.Error("updating the PR dependency graph failed; keeping the old one and retrying later", "err", err)
+		} else {
+			for _, pr := range prs {
+				k := depgraph.Key(pr)
+				hold, _ := next.Hold(k, func(string) bool { return true })
+				d.Log.Info("dependency graph", "pr", k, "ready", hold == "", "why", hold)
+			}
+		}
+		select {
+		case d.kick <- struct{}{}:
+		default:
+		}
+	}()
+	return g
+}
+
 // evaluate decides for one PR, acts on non-task decisions, and returns a
 // candidate if the PR is waiting to start a task.
-func (d *Daemon) evaluate(ctx context.Context, repo config.Repo, perm model.Permission, pr model.PR) (*candidate, error) {
+func (d *Daemon) evaluate(ctx context.Context, repo config.Repo, perm model.Permission, pr model.PR, held string, dependency bool) (*candidate, error) {
 	k := key(repo, pr.Number)
 	st, err := d.Store.PR(repo.FullName(), pr.Number)
 	if err != nil {
@@ -319,7 +432,7 @@ func (d *Daemon) evaluate(ctx context.Context, repo config.Repo, perm model.Perm
 	d.mu.Unlock()
 	in := reconcile.Input{
 		PR: pr, State: st, Threads: threads, Policy: repo.Policy,
-		BotUser: d.W.BotUser, Perm: perm, Running: running,
+		BotUser: d.W.BotUser, Perm: perm, Running: running, Held: held, Dependency: dependency,
 	}
 	dec := reconcile.Decide(in)
 	if !dec.Action.IsTask() {

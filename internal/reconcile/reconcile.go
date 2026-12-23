@@ -82,6 +82,9 @@ type Input struct {
 	BotUser string
 	Perm    model.Permission
 	Running string // kind of the task currently running for this PR, or ""
+	Held    string // why the PR must wait for other PRs (dependency graph), or ""
+	// Dependency: the PR depends on an open PR (Held is also set while the graph is being made).
+	Dependency bool
 }
 
 // LabelPlan lists label changes to apply.
@@ -110,6 +113,9 @@ type Decision struct {
 // Decide computes the next action for a PR.
 func Decide(in Input) Decision {
 	d := decide(in)
+	if in.Held != "" && (d.Action.IsTask() || d.Action == ActRunCI) {
+		d = Decision{Action: ActWait, Reason: in.Held, State: d.State, ClearThreads: d.ClearThreads, Unstuck: d.Unstuck}
+	}
 	d.StateChanged = d.State != in.State
 	d.Labels = PlanLabels(in, d)
 	return d
@@ -192,7 +198,7 @@ func decide(in Input) Decision {
 	if isStuck(in, st, store.TrackConflicts, nil) && pr.Mergeable == model.MergeableOK {
 		unstick(store.TrackConflicts) // the conflict is gone
 	}
-	if isStuck(in, st, store.TrackCI, nil) && len(failed)+len(pendingChecks)+len(missing) == 0 && len(pr.Checks) > 0 {
+	if isStuck(in, st, store.TrackCI, nil) && len(failed)+len(pendingChecks)+len(missing) == 0 && len(pr.Checks) > 0 && !ciHeld(in) {
 		unstick(store.TrackCI) // checks are green again
 	}
 	d.State = st
@@ -205,6 +211,10 @@ func decide(in Input) Decision {
 
 	canPush := canPushPR(in)
 	stuck := func(t store.Track, reason string) Decision {
+		if in.Held != "" { // what it waits for may well change this
+			d.Action, d.Reason = ActWait, in.Held
+			return d
+		}
 		d.Action, d.Reason, d.StuckTrack = ActMarkStuck, reason, t
 		d.State.SetStuck(t, reason, head)
 		return d
@@ -261,12 +271,15 @@ func decide(in Input) Decision {
 	}
 
 	// 3b. CI was held back ([skip ci]) while codebot reviewed; the reviews are
-	// done (or stuck), so start it on the final code.
+	// done or stuck, so start it.
 	if ciHeld(in) {
-		if !canPush {
+		if !canPush && !CIWaiting(pr, pol.CI) {
 			return wait("CI held back by codebot's [skip ci] commit; bot cannot push to this PR")
 		}
 		d.Action, d.Reason = ActRunCI, "reviews finished; run the CI that was held back during review"
+		if stuckOn(store.TrackReview) {
+			d.Reason = "review stuck; run the CI that was held back during review"
+		}
 		return d
 	}
 
@@ -342,6 +355,12 @@ func resetBudget(st store.PRState) store.PRState {
 	return st
 }
 
+// Trusted reports whether codebot may show a PR's content to codex at all:
+// not PRs from forks outside the allowlist or by ignored authors.
+func Trusted(pr model.PR, s config.Scope) bool {
+	return (!pr.IsCrossRepo || containsFold(s.ForkOwnerAllowlist, pr.HeadOwner)) && !containsFold(s.IgnoreAuthors, pr.Author)
+}
+
 func ineligible(in Input) string {
 	pr, s := in.PR, in.Policy.Scope
 	switch {
@@ -380,11 +399,22 @@ func canPushPR(in Input) bool {
 // and pull_request workflows for that commit.
 const SkipCIMarker = "[skip ci]"
 
-// ciHeld reports whether the PR head is a codebot commit that skipped CI, so
-// CI hasn't run on the head yet. A human's [skip ci] is left alone.
+// CIWaiting reports whether a workflow on the PR head waits for codebot's
+// approval (ci.approval_environment), whoever pushed.
+func CIWaiting(pr model.PR, ci config.CI) bool {
+	return ci.ApprovalEnvironment != "" && slices.ContainsFunc(pr.Checks, func(c model.Check) bool {
+		return c.State == model.CheckPending && c.Conclusion == "WAITING"
+	})
+}
+
+// ciHeld reports whether CI on the PR head is held back until the reviews are
+// done or stuck: it waits for approval, or the head is a codebot commit that skipped
+// CI. A human's [skip ci] is left alone. With an approval gate, skipped heads
+// count even if skip_during_review is off, since they may predate the gate.
 func ciHeld(in Input) bool {
-	h := in.PR.Head
-	return in.Policy.CI.SkipDuringReview && h.HasTrailer(in.Policy.Commit.Trailer) && strings.Contains(h.Message, SkipCIMarker)
+	h, ci := in.PR.Head, in.Policy.CI
+	return CIWaiting(in.PR, ci) || (ci.SkipDuringReview || ci.ApprovalEnvironment != "") &&
+		h.HasTrailer(in.Policy.Commit.Trailer) && strings.Contains(h.Message, SkipCIMarker)
 }
 
 // maintainerReplied reports whether a thread's last comment is a reply from
@@ -534,17 +564,18 @@ func PlanLabels(in Input, d Decision) LabelPlan {
 		trackStuck[t] = isStuck(in, d.State, t, d.Unstuck)
 	}
 	want := map[string]bool{
-		l.Reviewing:        next == config.TaskReview,
-		l.Fixing:           next != "" && next != config.TaskReview,
-		l.Approved:         d.Action == ActApprove || d.Action == ActDone,
-		l.ChangesRequested: hasOutstanding(in, trackStuck),
-		l.WaitingForCI:     d.WaitingForCI,
-		l.StuckReview:      trackStuck[store.TrackReview],
-		l.StuckCI:          trackStuck[store.TrackCI],
-		l.StuckConflicts:   trackStuck[store.TrackConflicts],
+		l.Reviewing:            next == config.TaskReview,
+		l.Fixing:               next != "" && next != config.TaskReview,
+		l.Approved:             d.Action == ActApprove || d.Action == ActDone,
+		l.ChangesRequested:     hasOutstanding(in, trackStuck),
+		l.WaitingForCI:         d.WaitingForCI,
+		l.WaitingForDependency: in.Dependency && in.Running == "",
+		l.StuckReview:          trackStuck[store.TrackReview],
+		l.StuckCI:              trackStuck[store.TrackCI],
+		l.StuckConflicts:       trackStuck[store.TrackConflicts],
 	}
 	var p LabelPlan
-	for _, name := range []string{l.ChangesRequested, l.WaitingForCI, l.Reviewing, l.Fixing, l.Approved,
+	for _, name := range []string{l.ChangesRequested, l.WaitingForCI, l.WaitingForDependency, l.Reviewing, l.Fixing, l.Approved,
 		l.StuckReview, l.StuckCI, l.StuckConflicts} {
 		if name == "" {
 			continue

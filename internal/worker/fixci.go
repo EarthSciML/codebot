@@ -118,7 +118,7 @@ func (w *Worker) FixCI(ctx context.Context, repo config.Repo, pr model.PR, faile
 	if msg == "" {
 		msg = "fix: make CI pass"
 	}
-	sha, _, err := co.wt.CommitAll(ctx, who, msg+trailer(pol, taskID))
+	sha, _, err := co.wt.CommitAll(ctx, who, msg+holdCI(pol)+trailer(pol, taskID))
 	if err != nil {
 		return nil, err
 	}

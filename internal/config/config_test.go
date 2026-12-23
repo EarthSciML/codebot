@@ -22,7 +22,7 @@ func TestDefaultsApplied(t *testing.T) {
 		t.Errorf("daemon defaults not applied: %+v", cfg)
 	}
 	p := cfg.Repos[0].Policy
-	if p.Limits.MaxRounds != 0 || p.Codex.Model != "gpt-6.2-sol" || p.Codex.ReasoningEffort != "medium" {
+	if p.Limits.MaxRounds != 0 || p.Codex.Model != "gpt-6.3-astra" || p.Codex.ReasoningEffort != "low" {
 		t.Errorf("builtin policy not applied: %+v", p)
 	}
 	if p.Codex.ForTask(TaskReview).Sandbox != "read-only" {
@@ -70,10 +70,10 @@ repos:
 		t.Errorf("labels = %+v", b.Policy.Labels)
 	}
 	r := a.Policy.Codex.ForTask(TaskReview)
-	if r.ReasoningEffort != "max" || r.Sandbox != "read-only" || r.Model != "gpt-6.2-sol" {
+	if r.ReasoningEffort != "max" || r.Sandbox != "read-only" || r.Model != "gpt-6.3-astra" {
 		t.Errorf("review codex = %+v", r)
 	}
-	if f := a.Policy.Codex.ForTask(TaskFixCI); f.ReasoningEffort != "medium" || f.Network == nil || !*f.Network {
+	if f := a.Policy.Codex.ForTask(TaskFixCI); f.ReasoningEffort != "low" || f.Network == nil || !*f.Network {
 		t.Errorf("fix-ci codex = %+v", f)
 	}
 }

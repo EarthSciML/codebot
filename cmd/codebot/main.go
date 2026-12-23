@@ -19,6 +19,7 @@ import (
 
 	"github.com/ctessum/codebot/internal/config"
 	"github.com/ctessum/codebot/internal/daemon"
+	"github.com/ctessum/codebot/internal/depgraph"
 	"github.com/ctessum/codebot/internal/gh"
 	"github.com/ctessum/codebot/internal/gitws"
 	"github.com/ctessum/codebot/internal/model"
@@ -44,6 +45,8 @@ SIGHUP reloads the config; SIGINT/SIGTERM stop it (running tasks abort).
 
 once: one reconcile pass. -dry-run prints decisions and runs nothing;
 -no-post runs codex tasks but posts nothing and changes nothing on GitHub.
+Without -pr it skips PRs that depend on another open PR, going by the
+dependency graph the daemon last made; -pr ignores the graph.
 `
 
 func main() {
@@ -134,6 +137,43 @@ type env struct {
 	token  string
 	st     *store.Store // nil if read-only and no state yet
 	unlock func()
+
+	// hold says why a PR must wait for others; nil means never (see loadGraph).
+	hold  func(model.PR) (why string, dependency bool)
+	snaps map[string]model.Repo // fetched by loadGraph, each used once
+}
+
+// loadGraph makes evaluate hold PRs according to the daemon's saved
+// dependency graph. It snapshots every repo to see which PRs are still open.
+func (e *env) loadGraph(ctx context.Context) (*depgraph.Graph, error) {
+	b, err := e.st.Graph()
+	if err != nil {
+		return nil, err
+	}
+	g, err := depgraph.Decode(b)
+	if err != nil {
+		return nil, err
+	}
+	open, unknown := map[string]bool{}, map[string]bool{}
+	e.snaps = map[string]model.Repo{}
+	for _, r := range e.cfg.Repos {
+		snap, _, err := e.client.Snapshot(ctx, r.Owner, r.Name)
+		if err != nil {
+			unknown[r.FullName()] = true // evaluate reports the error
+			continue
+		}
+		e.snaps[r.FullName()] = snap
+		for _, pr := range snap.PRs {
+			open[depgraph.Key(pr)] = true
+		}
+	}
+	e.hold = func(pr model.PR) (string, bool) {
+		return g.Hold(depgraph.Key(pr), func(k string) bool {
+			repo, _, _ := strings.Cut(k, "#")
+			return open[k] || unknown[repo]
+		})
+	}
+	return g, nil
 }
 
 // setupRW is setup plus the data-dir lock and a writable store.
@@ -220,9 +260,13 @@ type evaluated struct {
 // evaluate snapshots a repo and runs the reconciler on each PR without
 // changing anything.
 func (e *env) evaluate(ctx context.Context, r config.Repo, only int) (model.Repo, []evaluated, error) {
-	snap, _, err := e.client.Snapshot(ctx, r.Owner, r.Name)
-	if err != nil {
-		return snap, nil, err
+	snap, ok := e.snaps[r.FullName()]
+	delete(e.snaps, r.FullName())
+	if !ok {
+		var err error
+		if snap, _, err = e.client.Snapshot(ctx, r.Owner, r.Name); err != nil {
+			return snap, nil, err
+		}
 	}
 	var out []evaluated
 	for _, pr := range snap.PRs {
@@ -244,6 +288,9 @@ func (e *env) evaluate(ctx context.Context, r config.Repo, only int) (model.Repo
 		in := reconcile.Input{
 			PR: pr, State: st, Threads: threads, Policy: r.Policy,
 			BotUser: e.cfg.GitHubUser, Perm: snap.Permission, Running: running,
+		}
+		if e.hold != nil {
+			in.Held, in.Dependency = e.hold(pr)
 		}
 		out = append(out, evaluated{pr: pr, in: in, dec: reconcile.Decide(in)})
 	}
@@ -269,6 +316,13 @@ func cmdStatus(ctx context.Context, args []string) error {
 		fmt.Print("   (no state yet)")
 	}
 	fmt.Println()
+	g, err := e.loadGraph(ctx)
+	if err != nil {
+		return err
+	}
+	if g != nil {
+		fmt.Printf("dependency graph: %d PR(s), as of %s\n", len(g.Nodes), g.AsOf.Format(time.DateTime))
+	}
 
 	for _, r := range e.cfg.Repos {
 		if *repoFilter != "" && !strings.EqualFold(*repoFilter, r.FullName()) {
@@ -306,6 +360,9 @@ func cmdStatus(ctx context.Context, args []string) error {
 		fmt.Println("\nRecent tasks:")
 		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 		for _, t := range tasks {
+			if t.Kind == config.TaskGraph {
+				t.Repo = "(all repos)"
+			}
 			fmt.Fprintf(tw, "  %d\t%s#%d\t%s\t%s\t%s\t%.8s\n", t.ID, t.Repo, t.Number, t.Kind, t.Status,
 				t.StartedAt.Format(time.DateTime), t.HeadSHA)
 		}
@@ -397,6 +454,11 @@ func cmdOnce(ctx context.Context, args []string) error {
 		return err
 	}
 	defer e.close()
+	if onlyRepo == "" {
+		if _, err := e.loadGraph(ctx); err != nil {
+			return err
+		}
+	}
 
 	var w *worker.Worker
 	if !*dry {
