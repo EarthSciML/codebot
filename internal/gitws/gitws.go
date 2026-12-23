@@ -36,7 +36,8 @@ func New(dataDir, token string) *Workspace {
 	return &Workspace{dataDir: dataDir, token: token, RemoteBase: "https://github.com/", locks: map[string]*sync.Mutex{}}
 }
 
-func (w *Workspace) mirrorPath(fullName string) string {
+// MirrorPath is where a repo's bare mirror lives.
+func (w *Workspace) MirrorPath(fullName string) string {
 	return filepath.Join(w.dataDir, "mirrors", fullName+".git")
 }
 
@@ -128,9 +129,42 @@ func (w *Workspace) Sync(ctx context.Context, fullName string, number int, baseR
 	return head, base, nil
 }
 
+// PRInfo is what a PR changes relative to its merge base.
+type PRInfo struct {
+	Diff  string
+	Files []string
+	Log   string // one line per commit
+}
+
+// PRInfo fetches a PR and describes its changes, without a checkout.
+func (w *Workspace) PRInfo(ctx context.Context, fullName string, number int, baseRef string) (PRInfo, error) {
+	var info PRInfo
+	head, base, err := w.Sync(ctx, fullName, number, baseRef)
+	if err != nil {
+		return info, err
+	}
+	mirror := w.MirrorPath(fullName)
+	mb, err := w.git(ctx, mirror, nil, "merge-base", base, head)
+	if err != nil {
+		return info, err
+	}
+	files, err := w.git(ctx, mirror, nil, "diff", "--name-only", "--no-renames", "-z", mb, head)
+	if err != nil {
+		return info, err
+	}
+	if files = strings.Trim(files, "\x00"); files != "" {
+		info.Files = strings.Split(files, "\x00")
+	}
+	if info.Log, err = w.git(ctx, mirror, nil, "log", "--oneline", "--no-merges", mb+".."+head); err != nil {
+		return info, err
+	}
+	info.Diff, err = w.git(ctx, mirror, nil, "diff", "--no-color", "--no-ext-diff", mb, head)
+	return info, err
+}
+
 // ensureMirror clones the bare mirror if it doesn't exist yet. Hold the lock.
 func (w *Workspace) ensureMirror(ctx context.Context, fullName string) (string, error) {
-	mirror := w.mirrorPath(fullName)
+	mirror := w.MirrorPath(fullName)
 	if _, err := os.Stat(filepath.Join(mirror, "HEAD")); err != nil {
 		if err := os.MkdirAll(filepath.Dir(mirror), 0o755); err != nil {
 			return "", err
@@ -172,7 +206,7 @@ type Worktree struct {
 func (w *Workspace) AddWorktree(ctx context.Context, fullName string, taskID int64, sha string) (*Worktree, error) {
 	unlock := w.lock(fullName)
 	defer unlock()
-	mirror := w.mirrorPath(fullName)
+	mirror := w.MirrorPath(fullName)
 	taskDir := filepath.Join(w.dataDir, "tasks", strconv.FormatInt(taskID, 10))
 	dir := filepath.Join(taskDir, "wt")
 	if err := os.MkdirAll(taskDir, 0o755); err != nil {

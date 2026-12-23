@@ -156,6 +156,10 @@ CREATE TABLE IF NOT EXISTS ci_speed (
   repo TEXT PRIMARY KEY,
   checked_until INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS dep_graph (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  graph BLOB NOT NULL
+);
 `
 
 // Open opens (creating if needed) the database at path.
@@ -430,5 +434,25 @@ func (s *Store) CISpeedCheckedUntil(repo string) (time.Time, error) {
 func (s *Store) SetCISpeedCheckedUntil(repo string, t time.Time) error {
 	_, err := s.db.Exec(`INSERT INTO ci_speed (repo, checked_until) VALUES (?,?)
 ON CONFLICT(repo) DO UPDATE SET checked_until=excluded.checked_until`, repo, t.Unix())
+	return err
+}
+
+// Graph returns the saved PR dependency graph (JSON), or nil if there is none.
+func (s *Store) Graph() ([]byte, error) {
+	if s == nil {
+		return nil, nil
+	}
+	var b []byte
+	err := s.db.QueryRow(`SELECT graph FROM dep_graph WHERE id=1`).Scan(&b)
+	if errors.Is(err, sql.ErrNoRows) || err != nil && strings.Contains(err.Error(), "no such table") {
+		return nil, nil // the table is missing if an older version made the database and it was opened read-only
+	}
+	return b, err
+}
+
+// SaveGraph replaces the saved PR dependency graph.
+func (s *Store) SaveGraph(b []byte) error {
+	_, err := s.db.Exec(`INSERT INTO dep_graph (id, graph) VALUES (1,?)
+		ON CONFLICT(id) DO UPDATE SET graph=excluded.graph`, b)
 	return err
 }

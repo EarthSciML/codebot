@@ -70,7 +70,7 @@ func (w *Worker) ResolveConflicts(ctx context.Context, repo config.Repo, pr mode
 	if err != nil {
 		return nil, err
 	}
-	msg := fmt.Sprintf("Merge branch '%s' into %s", pr.BaseRef, pr.HeadRef) + trailer(pol, taskID)
+	msg := fmt.Sprintf("Merge branch '%s' into %s", pr.BaseRef, pr.HeadRef) + holdCI(pol) + trailer(pol, taskID)
 	sha, conflicts, err := co.wt.Merge(ctx, who, "refs/codebot/base/"+pr.BaseRef, msg)
 	if err != nil {
 		return nil, err
@@ -105,7 +105,7 @@ func (w *Worker) ResolveConflicts(ctx context.Context, repo config.Repo, pr mode
 		}
 		body := fmt.Sprintf("Merge branch '%s' into %s\n\n%s\n\nResolved conflicts:\n%s",
 			pr.BaseRef, pr.HeadRef, strings.TrimSpace(out.Summary), strings.Join(lines, "\n"))
-		if sha, err = co.wt.FinishMerge(ctx, who, conflicts, body+trailer(pol, taskID)); err != nil {
+		if sha, err = co.wt.FinishMerge(ctx, who, conflicts, body+holdCI(pol)+trailer(pol, taskID)); err != nil {
 			return nil, err
 		}
 	}

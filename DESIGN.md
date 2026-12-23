@@ -16,7 +16,7 @@ this table is hardcoded; the table lists the *default* values.
 | Repos | EarthSciML/{EarthSciAST, EarthSciIntegrator, EarthSciASTDiff, EarthSciIO} |
 | Fork allowlist | Forks owned by `ctessum-claude` |
 | Drafts | Processed like any other PR |
-| Model | codex `gpt-6.2-sol` (latest sol), reasoning effort `medium`, for all tasks |
+| Model | codex `gpt-6.3-astra`, reasoning effort `low` (codex's own defaults), for all tasks |
 | Thread resolution | Bot resolves every thread it fixed, human-authored included |
 | Trigger | Polling daemon (no public endpoint needed) |
 | Host | This cluster: a Slurm job inside tmux; any node. Manual restart after walltime |
@@ -27,6 +27,7 @@ this table is hardcoded; the table lists the *default* values.
 | Re-review | Incremental (commits since last reviewed SHA), full PR as context; capped rounds |
 | Blocking | **Every** finding must be fixed/resolved before approval |
 | Conflicts | Proactively detected; resolved by merging base in; never force-push; abort on race |
+| PR selection | Only PRs with no open antecedent in an agent-maintained dependency graph across all repos |
 | Concurrency | Configurable, default 4 codex tasks; at most 1 per PR |
 | Give-up | per-track stuck label (`bot review stuck`, `bot CI stuck`, `bot conflicts stuck`) + explanatory PR comment |
 
@@ -63,6 +64,22 @@ this table is hardcoded; the table lists the *default* values.
 * **Workers**: run one task each in a fresh worktree; the daemon, not codex, does every
   GitHub write and every `git push`.
 
+### PR dependency graph
+
+`internal/depgraph` + the `graph` codex task decide which PRs are worked on. When the open PRs changed
+since the last graph (opened, closed, title/description/base/draft edited, a push without codebot's
+trailer) or it is older than `graph_refresh`, the daemon runs the agent in the background, outside the
+task slots. It gets an index of all open PRs with shared files, every description and diff, the
+mirrors, and its previous graph, and returns each PR's direct antecedents (`explicit` or `implicit`,
+with a reason). PRs from non-allowlisted forks and ignored authors are left out. The daemon drops edges to
+unknown PRs and edges that would close a cycle, and saves the graph (`dep_graph` table).
+
+A PR with an open antecedent, or not in the graph yet, is *held*: the reconciler turns any task, `run-ci`
+or mark-stuck into a wait, but labels, bookkeeping and approval continue. Whether antecedents are open is
+checked every pass, so a merge frees dependents without waiting for the agent; antecedents of a closed
+PR carry over until the next graph. If the agent fails, the old graph stays in use and it is retried after
+`limits.retry_backoff`; PRs not in it stay held.
+
 ### Per-PR action priority
 
 Evaluated top to bottom each poll; first match wins. Nothing is scheduled for a PR that
@@ -77,13 +94,14 @@ already has a task running.
    (label `bot reviewing` while it runs).
 5. **Unresolved actionable threads** (bot's own, or human with write access) → `fix-review` task.
 5b. **CI held back during review** (`ci.skip_during_review`: the head is a codebot commit marked
-   `[skip ci]`, and the review is done or stuck) → `run-ci`: push an empty commit via the API
+   `[skip ci]`, and the review is done, not stuck) → `run-ci`: push an empty commit via the API
    (fast-forward only), recorded as reviewed.
 6. **Failed checks on head** (completed with failure/timed_out/cancelled) → `fix-ci` task.
 7. **Checks pending** → wait.
 8. **Everything green, all threads resolved, head reviewed** → add `bot approved`.
 
-**Labels.** `bot reviewing` / `bot fixing` are on while that task runs *or* is the PR's
+**Labels.** `codebot waiting for dependency` is on while the PR has an open antecedent in the
+dependency graph and no task is running on it. `bot reviewing` / `bot fixing` are on while that task runs *or* is the PR's
 next step (queued behind the concurrency limit, or waiting for the next poll), so a PR
 the bot is about to work on always shows it. `bot waiting for CI` is on when pending
 checks are all that stand between the PR and approval.
@@ -91,7 +109,7 @@ checks are all that stand between the PR and approval.
 actionable threads, failing checks, or a conflict), whatever step is running, so a PR
 waiting between tasks still shows its status. `bot approved` and the stuck labels are the
 terminal states; both clear `bot changes requested`. The two status labels
-(`changes_requested`, `waiting_for_ci`) are optional: an empty name disables them.
+(`changes_requested`, `waiting_for_ci`) and `waiting_for_dependency` are optional: an empty name disables them.
 
 The order means each fix commit is itself reviewed (step 4) before more fixing, and CI is
 only chased once review is settled (avoids fixing CI on code that's about to change).
@@ -199,13 +217,19 @@ stuck label to stop that kind of work.
   codebot resolves the thread) or `deferred` (codebot opens a follow-up issue and resolves the
   thread). Both require a maintainer in the thread.
 
-**CI during review.** With `ci.skip_during_review`, fix-review commits carry `[skip ci]`, so
+**CI during review.** With `ci.skip_during_review`, all codebot commits on PRs carry `[skip ci]`, so
 Actions doesn't start a run that the next review round would cancel. GitHub then reports no
 Actions checks for that head, so required checks show as expected, never as passed. Once the
-review track has no work left (or is stuck), step 5b starts CI with one empty commit, and CI
-fixing proceeds as usual. Fix-ci and resolve-conflicts commits don't skip CI. Caveat: a squash
+review track has no work left and isn't stuck, step 5b starts CI with one empty commit, and CI
+fixing proceeds as usual. Pushes by others still start CI. Caveat: a squash
 merge with the default commit-list message would carry `[skip ci]` onto the base branch; a merge
 commit (titled with the PR) or rebase merge doesn't.
+
+With `ci.approval_environment`, a head with a check in state `WAITING` also counts as held, whoever
+pushed it, and step 5b approves its waiting runs through the API. Repos whose PR workflows all wait for
+that environment set `skip_during_review: false`: no `[skip ci]`, no empty commits, no squash-merge
+caveat. The two work together, so a repo can switch at any time; a `[skip ci]` head left over from
+before still gets its empty commit.
 
 **CI track.** `max_ci_attempts` (default 3) per PR; also stuck if the same checks fail again
 after a fix attempt (`stuck_on_repeated_ci_signature`), or codex says `needs_human`.
@@ -259,6 +283,7 @@ poll_interval: 90s                   # stretched automatically to fit the GraphQ
 thread_refresh: 10m                  # refetch an unchanged PR's review threads this often
 graphql_reserve: 500                 # GraphQL points/hour left for other users of github_user
 max_concurrent_tasks: 4
+graph_refresh: 6h                    # redo the PR dependency graph at least this often
 shutdown_grace: 60s                  # time for codex children to exit on SIGTERM
 log_level: info
 
@@ -283,7 +308,7 @@ defaults:
     max_inline_comments: 50
   ci:
     fix_failures: true
-    skip_during_review: true                  # [skip ci] on fix-review commits; one CI run after review
+    skip_during_review: true                  # [skip ci] on codebot's commits; one CI run after review
     ignore_checks: []                         # check names never chased (regex)
     required_checks: []                       # empty = all reported checks must pass
     log_tail_lines: 400
@@ -297,11 +322,12 @@ defaults:
     task_timeout: 45m
   codex:
     binary: codex
-    model: gpt-6.2-sol                        # or "latest:sol" → newest *-sol in codex's model list
-    reasoning_effort: medium
+    model: gpt-6.3-astra                      # or "latest:sol" → newest *-sol in codex's model list
+    reasoning_effort: low
     extra_args: []
     tasks:                                    # per-task overrides of the codex block
       review:            {sandbox: read-only}
+      graph:             {sandbox: read-only}   # from defaults only
       fix-review:        {sandbox: workspace-write, network: true}
       fix-ci:            {sandbox: workspace-write, network: true}
       resolve-conflicts: {sandbox: workspace-write, network: true}
@@ -365,7 +391,7 @@ tail -f <data_dir>/logs/codebot.log   # daemon log; per-task prompts/transcripts
 kill -HUP <pid>                       # reload codebot.yaml (policies, repo list)
 kill -USR1 <pid>                      # drain: start no new tasks, exit when running ones finish
 ```
-**Scheduling.** Each pass collects every PR whose next step is a task, across all repos,
+**Scheduling.** Each pass collects every PR that isn't held and whose next step is a task, across all repos,
 and fills free slots oldest-waiting first (ties: the PR that has gone longest without a
 task). A PR that just finished a task re-joins the back of the queue, so one busy repo
 or PR can't starve the others.
@@ -382,5 +408,5 @@ aborted; they are redone on the next start. A failed task is retried after
   (or Triage + push) access to EarthSciIntegrator, EarthSciASTDiff and EarthSciIO to label,
   push fixes, and resolve threads. Until then the daemon runs those repos in review-only
   mode: it detects missing permissions at startup and logs a warning.
-* `latest:sol` model resolution reads codex's cached model list; pinning `gpt-6.2-sol` is
+* `latest:sol` model resolution reads codex's cached model list; pinning a model is
   the default so behaviour doesn't change silently when a new model ships.

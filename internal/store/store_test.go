@@ -107,3 +107,23 @@ func TestCISpeedCheckedUntil(t *testing.T) {
 		}
 	}
 }
+
+func TestGraph(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if b, err := s.Graph(); err != nil || b != nil {
+		t.Fatalf("empty store: %q %v", b, err)
+	}
+	for _, g := range []string{`{"a":1}`, `{"a":2}`} {
+		if err := s.SaveGraph([]byte(g)); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := s.Graph(); err != nil || string(b) != g {
+			t.Fatalf("got %q %v, want %s", b, err, g)
+		}
+	}
+}

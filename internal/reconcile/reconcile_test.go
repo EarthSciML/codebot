@@ -592,10 +592,10 @@ func TestRunHeldCI(t *testing.T) {
 		{"review findings left to fix", input(held, func(in *Input) {
 			in.PR.Threads = []model.Thread{botFinding("T1", "blocking")}
 		}), ActFixReview},
-		{"review stuck: still run CI", input(held, func(in *Input) {
+		{"review stuck: CI stays held", input(held, func(in *Input) {
 			in.State.StuckReason = "not improving"
 			in.PR.Labels = []string{"bot review stuck"}
-		}), ActRunCI},
+		}), ActStuck},
 		{"a human's [skip ci] is respected", input(held, func(in *Input) {
 			in.PR.Head.Message = "docs " + SkipCIMarker
 		}), ActApprove}, // as for any PR without checks; codebot doesn't start CI
@@ -613,5 +613,115 @@ func TestRunHeldCI(t *testing.T) {
 				t.Errorf("action = %s (%s), want %s", d.Action, d.Reason, tc.want)
 			}
 		})
+	}
+}
+
+func TestHeldPR(t *testing.T) {
+	held := func(in *Input) { in.Held = "depends on o/r#1" }
+	failing := []model.Check{{Name: "test", State: model.CheckFailure}}
+	for name, mut := range map[string]func(*Input){
+		"review":     func(in *Input) { in.State.LastReviewedSHA = "" },
+		"conflict":   func(in *Input) { in.PR.Mergeable = model.Conflicting },
+		"fix-review": func(in *Input) { in.PR.Threads = []model.Thread{botFinding("T1", "blocking")} },
+		"fix-ci":     func(in *Input) { in.PR.Checks = failing },
+		"mark-stuck": func(in *Input) { in.PR.Checks, in.State.CIAttempts = failing, 3 },
+		"run-ci": func(in *Input) {
+			in.Policy.CI.SkipDuringReview = true
+			in.PR.Head.Message = "fix [skip ci]\n\nCodebot-Task: 3"
+		},
+	} {
+		in := input(mut, func(in *Input) { in.PR.Labels = []string{"bot reviewing"} })
+		if d := Decide(in); d.Action == ActWait {
+			t.Errorf("%s: should act when not held", name)
+		}
+		held(&in)
+		d := Decide(in)
+		if d.Action != ActWait || d.Reason != in.Held {
+			t.Errorf("%s: got %s (%s), want wait", name, d.Action, d.Reason)
+		}
+		if d.State.StuckCIReason != "" || !slices.Contains(d.Labels.Remove, "bot reviewing") {
+			t.Errorf("%s: state %+v labels %+v", name, d.State, d.Labels)
+		}
+	}
+	// A human push still resets the budget, and finished PRs stay approved.
+	in := input(held, func(in *Input) { in.State.CIAttempts = 2; in.PR.Head = model.Commit{OID: "new", Message: "x"} })
+	if d := Decide(in); d.Action != ActWait || d.State.CIAttempts != 0 || !d.ClearThreads || !d.StateChanged {
+		t.Errorf("human push while held: %+v", d)
+	}
+	if d := Decide(input(held)); d.Action != ActApprove {
+		t.Errorf("clean held PR: %s", d.Action)
+	}
+}
+
+func TestHeldCIDoesNotUnstickCI(t *testing.T) {
+	in := input(func(in *Input) {
+		in.Policy.CI.SkipDuringReview = true
+		in.State.StuckCIReason = "failing"
+		in.PR.Labels = []string{"bot CI stuck"}
+		in.PR.Head.Message = "Merge main\n\n" + SkipCIMarker + "\n\nCodebot-Task: 12"
+	})
+	if d := Decide(in); d.Action != ActRunCI || d.State.StuckCIReason == "" {
+		t.Errorf("got %s, stuck %q", d.Action, d.State.StuckCIReason)
+	}
+}
+
+func TestWaitingForDependencyLabel(t *testing.T) {
+	const label = "codebot waiting for dependency"
+	dep := func(in *Input) { in.Held, in.Dependency = "depends on o/r#1", true }
+	unreviewed := func(in *Input) { in.State.LastReviewedSHA = "" }
+	labelled := func(in *Input) { in.PR.Labels = []string{label} }
+	if d := Decide(input(dep, unreviewed)); !slices.Contains(d.Labels.Add, label) {
+		t.Errorf("label not added: %+v", d.Labels)
+	}
+	if d := Decide(input(unreviewed, labelled)); !slices.Contains(d.Labels.Remove, label) {
+		t.Errorf("label not removed once the dependency is gone: %+v", d.Labels)
+	}
+	// Merely waiting for the graph to be made isn't a dependency.
+	if d := Decide(input(unreviewed, func(in *Input) { in.Held = "waiting for the graph" })); slices.Contains(d.Labels.Add, label) {
+		t.Errorf("label added without a dependency: %+v", d.Labels)
+	}
+	if d := Decide(input(dep, unreviewed, func(in *Input) { in.Policy.Labels.WaitingForDependency = "" })); slices.Contains(d.Labels.Add, "") {
+		t.Error("disabled label used")
+	}
+}
+
+func TestApprovalGate(t *testing.T) {
+	gated := func(in *Input) {
+		in.Policy.CI.SkipDuringReview, in.Policy.CI.ApprovalEnvironment = true, "pr-ci"
+		in.PR.Checks = []model.Check{{Name: "CI approval (Lint)", State: model.CheckPending, Conclusion: "WAITING"}}
+	}
+	for _, tc := range []struct {
+		name string
+		mut  func(*Input)
+		want Action
+	}{
+		{"reviewed: approve", func(*Input) {}, ActRunCI},
+		{"approving needs no push access to the fork", func(in *Input) {
+			in.PR.IsCrossRepo, in.PR.HeadOwner, in.PR.MaintainerCanModify = true, "someone", false
+			in.Policy.Scope.ForkOwnerAllowlist = []string{"someone"}
+		}, ActRunCI},
+		{"human push not reviewed", func(in *Input) { in.PR.Head = model.Commit{OID: "new", Message: "x"} }, ActReview},
+		{"review stuck", func(in *Input) {
+			in.State.StuckReason, in.PR.Labels = "not improving", []string{"bot review stuck"}
+		}, ActStuck},
+		{"waiting for another PR", func(in *Input) { in.Held = "depends on o/r#1" }, ActWait},
+		{"already approved: ordinary pending checks", func(in *Input) { in.PR.Checks[0].Conclusion = "IN_PROGRESS" }, ActWait},
+	} {
+		if d := Decide(input(gated, tc.mut)); d.Action != tc.want {
+			t.Errorf("%s: %s (%s), want %s", tc.name, d.Action, d.Reason, tc.want)
+		}
+	}
+}
+
+// A repo that just switched to the approval gate may have codebot [skip ci]
+// heads: they have no checks, but must get CI before approval.
+func TestSkippedHeadAfterSwitchToGate(t *testing.T) {
+	in := input(func(in *Input) {
+		in.Policy.CI.SkipDuringReview, in.Policy.CI.ApprovalEnvironment = false, "pr-ci"
+		in.PR.Head.Message = "fix\n\n" + SkipCIMarker + "\n\nCodebot-Task: 12"
+		in.PR.Checks = nil
+	})
+	if d := Decide(in); d.Action != ActRunCI || CIWaiting(in.PR, in.Policy.CI) {
+		t.Errorf("got %s, want run-ci by empty commit", d.Action)
 	}
 }

@@ -187,3 +187,16 @@ func TestLinesByAuthor(t *testing.T) {
 		t.Fatalf("got %+v", cl)
 	}
 }
+
+func TestPRInfo(t *testing.T) {
+	base, _ := origin(t)
+	ws := New(t.TempDir(), "")
+	ws.RemoteBase = base
+	info, err := ws.PRInfo(context.Background(), "o/r", 1, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(info.Files) != 1 || info.Files[0] != "b.txt" || !strings.Contains(info.Diff, "+b") || !strings.HasSuffix(info.Log, " feat") {
+		t.Errorf("info = %+v", info)
+	}
+}
